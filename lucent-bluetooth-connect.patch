@@ -1,0 +1,791 @@
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 71a3497..aed76e3 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -32,7 +32,7 @@ once_cell = "1.21.4"
+ parking_lot = "0.13.0"
+ image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
+ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2", "query", "form", "system-proxy"] }
+-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authentication_Identity", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Shutdown", "Win32_System_Environment", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Variant", "Win32_System_Wmi", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Performance", "Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Devices_Radios", "Networking_Connectivity", "Networking_NetworkOperators", "Win32_System_WinRT", "ApplicationModel", "Management", "Management_Deployment", "Win32_UI_Accessibility", "Win32_Devices_Display", "Win32_Globalization", "Win32_System_Rpc", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Ioctl", "Win32_System_IO", "Win32_NetworkManagement_WiFi", "Win32_System_RemoteDesktop", "Devices_Enumeration"] }
++windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authentication_Identity", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Shutdown", "Win32_System_Environment", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Variant", "Win32_System_Wmi", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Performance", "Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Devices_Radios", "Networking_Connectivity", "Networking_NetworkOperators", "Win32_System_WinRT", "ApplicationModel", "Management", "Management_Deployment", "Win32_UI_Accessibility", "Win32_Devices_Display", "Win32_Devices_Bluetooth", "Win32_Globalization", "Win32_System_Rpc", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Ioctl", "Win32_System_IO", "Win32_NetworkManagement_WiFi", "Win32_System_RemoteDesktop", "Devices_Enumeration"] }
+ chrono-tz = "0.10.4"
+ windows-core = "0.62.2"
+ # Already pulled in by `windows` (not re-exported there): IIterable for WinRT queries.
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 6ca4be6..35c7f8e 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -1230,6 +1230,12 @@ pub async fn bluetooth_pair(id: String) -> Result<(), String> {
+     blocking(move || crate::win32::bluetooth::pair(&id)).await
+ }
+ 
++/// Connects (`connect`) or disconnects a paired Bluetooth Classic device. Err("unsupported") for LE-only devices.
++#[tauri::command]
++pub async fn bluetooth_set_connected(id: String, connect: bool) -> Result<(), String> {
++    blocking(move || crate::win32::bluetooth::set_connected(&id, connect)).await
++}
++
+ #[tauri::command]
+ pub async fn virtual_desktops() -> Result<crate::win32::desktops::Desktops, String> {
+     blocking(|| Ok(crate::win32::desktops::list())).await
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 51ad861..3222903 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -293,6 +293,7 @@ pub fn run() {
+             commands::wifi_disconnect,
+             commands::bluetooth_devices,
+             commands::bluetooth_pair,
++            commands::bluetooth_set_connected,
+             commands::bluetooth_nearby,
+             commands::virtual_desktops,
+             commands::switch_desktop,
+diff --git a/src-tauri/src/storage/settings.rs b/src-tauri/src/storage/settings.rs
+index 775a151..06ad8a7 100644
+--- a/src-tauri/src/storage/settings.rs
++++ b/src-tauri/src/storage/settings.rs
+@@ -464,9 +464,10 @@ impl Settings {
+         matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
+     }
+ 
+-    /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
++    /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen
++    /// (« Seulement sur le bureau » hides it over apps, so it never keeps a band either).
+     pub fn reserves_space(&self) -> bool {
+-        self.window_overlap == "reserve" && !self.auto_hide_dock
++        self.window_overlap == "reserve" && !self.auto_hide_dock && !self.desktop_only
+     }
+ 
+     /// A full-width bar: the setting on a top / bottom dock (side docks stay columns).
+@@ -531,6 +532,8 @@ mod tests {
+         assert!(s.reserves_space());
+         let (s, _) = Settings::parse(r#"{"schema":8,"windowOverlap":"reserve","autoHideDock":true}"#);
+         assert!(!s.reserves_space(), "an auto-hiding dock never keeps a band of the screen");
++        let (s, _) = Settings::parse(r#"{"schema":8,"windowOverlap":"reserve","autoHideDock":false,"desktopOnly":true}"#);
++        assert!(!s.reserves_space(), "a dock that hides over apps never keeps a band of the screen");
+         let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"24h"}"#);
+         assert_eq!(s.time_format, "24h");
+         let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"25h"}"#);
+diff --git a/src-tauri/src/win32/bluetooth.rs b/src-tauri/src/win32/bluetooth.rs
+index 81da7d6..b0981fa 100644
+--- a/src-tauri/src/win32/bluetooth.rs
++++ b/src-tauri/src/win32/bluetooth.rs
+@@ -1,8 +1,9 @@
+ //! « Bluetooth … » list (Start menu quick settings, Quick Toggles flyout): paired Bluetooth Classic and LE devices with
+ //! their connection state and kind (from their device nodes, instant), then the unpaired ones Windows sees nearby
+ //! (association-endpoint watcher, a few seconds). A nearby device can be paired from Lucent (`pair`, no-PIN pairing; one that
+-//! needs a PIN fails and the UI opens Windows' page). Windows has no public API to connect / disconnect a paired
+-//! device for another app: a click opens Windows' Bluetooth page. Battery levels are not exposed by a documented endpoint property, so none is shown.
++//! needs a PIN fails and the UI opens Windows' page). A paired Bluetooth Classic device is connected / disconnected
++//! with `BluetoothSetServiceState` (`set_connected`); LE-only devices have no such API and fall back to Windows' Bluetooth
++//! page. Battery levels are not exposed by a documented endpoint property, so none is shown.
+ 
+ use serde::Serialize;
+ use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
+@@ -155,9 +156,77 @@ pub fn pair(id: &str) -> Result<(), String> {
+     }
+ }
+ 
++/// Classic Bluetooth address from a paired device-node id (`BTHENUM\DEV_AABBCCDDEEFF\...`). LE nodes (`BTHLE\...`)
++/// have no Classic service API: `None`.
++fn classic_address(id: &str) -> Option<u64> {
++    let upper = id.to_ascii_uppercase();
++    let rest = upper.strip_prefix("BTHENUM\\DEV_")?;
++    u64::from_str_radix(rest.get(..12)?, 16).ok()
++}
++
++/// Connects or disconnects a paired Classic device by switching its installed services (audio, HID...) on or off, the
++/// way Windows' own toggle does. Connecting cycles each service (off, then on) so a stale link is rebuilt.
++/// `Err("unsupported")` for an LE-only device: the UI opens Windows' Bluetooth page instead.
++pub fn set_connected(id: &str, connect: bool) -> Result<(), String> {
++    use windows::Win32::Devices::Bluetooth::{BluetoothFindFirstRadio, BluetoothFindRadioClose, BLUETOOTH_FIND_RADIO_PARAMS};
++    use windows::Win32::Foundation::{CloseHandle, HANDLE};
++    let address = classic_address(id).ok_or_else(|| "unsupported".to_string())?;
++    let params = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
++    let mut radio = HANDLE::default();
++    // SAFETY: `params` and `radio` outlive the call; the radio handle is closed below.
++    let find = unsafe { BluetoothFindFirstRadio(&params, &mut radio) }.map_err(|_| "no Bluetooth radio".to_string())?;
++    let _ = unsafe { BluetoothFindRadioClose(find) };
++    let out = set_services(radio, address, connect);
++    let _ = unsafe { CloseHandle(radio) };
++    out
++}
++
++fn set_services(radio: windows::Win32::Foundation::HANDLE, address: u64, connect: bool) -> Result<(), String> {
++    use windows::Win32::Devices::Bluetooth::{
++        BluetoothEnumerateInstalledServices, BluetoothGetDeviceInfo, BluetoothSetServiceState, BLUETOOTH_DEVICE_INFO, BLUETOOTH_SERVICE_DISABLE,
++        BLUETOOTH_SERVICE_ENABLE,
++    };
++    use windows::core::GUID;
++    const ERROR_ACCESS_DENIED: u32 = 5;
++    let mut info = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
++    info.Address.Anonymous.ullLong = address;
++    // SAFETY: every pointer passed below points at a live local; `guids` is sized from the count Windows reports.
++    unsafe {
++        if BluetoothGetDeviceInfo(Some(radio), &mut info) != 0 {
++            return Err("device not found".into());
++        }
++        let mut count = 0u32;
++        BluetoothEnumerateInstalledServices(Some(radio), &info, &mut count, None); // ERROR_MORE_DATA: fills `count`
++        if count == 0 {
++            return Err("no Bluetooth service on this device".into());
++        }
++        let mut guids = vec![GUID::zeroed(); count as usize];
++        if BluetoothEnumerateInstalledServices(Some(radio), &info, &mut count, Some(guids.as_mut_ptr())) != 0 {
++            return Err("could not list the device's services".into());
++        }
++        guids.truncate(count as usize);
++        let (mut done, mut denied) = (false, false);
++        for guid in &guids {
++            let code = if connect {
++                let _ = BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_DISABLE);
++                BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_ENABLE)
++            } else {
++                BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_DISABLE)
++            };
++            done |= code == 0;
++            denied |= code == ERROR_ACCESS_DENIED;
++        }
++        match (done, denied) {
++            (true, _) => Ok(()),
++            (false, true) => Err("Windows refused (access denied)".into()),
++            _ => Err(if connect { "could not connect" } else { "could not disconnect" }.into()),
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::kind_of;
++    use super::{classic_address, kind_of};
+ 
+     #[test]
+     fn device_classes_map_to_icons() {
+@@ -172,6 +241,14 @@ mod tests {
+         assert_eq!(kind_of(None, None, "Thermostat"), "other");
+     }
+ 
++    #[test]
++    fn classic_address_comes_from_the_node_id() {
++        assert_eq!(classic_address(r"BTHENUM\DEV_AABBCCDDEEFF\7&2A1B3C4D&0&BLUETOOTHDEVICE_AABBCCDDEEFF"), Some(0xAABB_CCDD_EEFF));
++        assert_eq!(classic_address(r"bthenum\dev_001122334455\x"), Some(0x0011_2233_4455));
++        assert_eq!(classic_address(r"BTHLE\DEV_AABBCCDDEEFF\x"), None);
++        assert_eq!(classic_address(r"BTHENUM\DEV_AABB"), None);
++    }
++
+     /// Live: the nearby scan ends on its own (it used to hang) and lists only unpaired devices.
+     #[test]
+     #[ignore]
+diff --git a/src-tauri/src/win32/window_manager.rs b/src-tauri/src/win32/window_manager.rs
+index 7416f5a..e320719 100644
+--- a/src-tauri/src/win32/window_manager.rs
++++ b/src-tauri/src/win32/window_manager.rs
+@@ -1127,9 +1127,75 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
+     !fg.has_caption || d3d_fullscreen
+ }
+ 
+-/// « Seulement sur le bureau »: the desktop, a shell surface (Start, Alt+Tab, the tray) or Lucent is in front.
+-pub fn desktop_in_front(fg: Option<&ForegroundInfo>) -> bool {
+-    fg.is_none_or(|fg| fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()))
++/// What the foreground window says for « Seulement sur le bureau ».
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum DesktopSignal {
++    /// The wallpaper (or the hidden Windows taskbar) has the focus: nothing covers the desktop.
++    Desktop,
++    /// A normal app window has the focus.
++    App,
++    /// Says nothing: no foreground window while one closes or minimizes, Lucent's own flyouts and menus, and the
++    /// transient shell surfaces (Start, Search, Alt+Tab, the tray overflow) that open over whatever was there.
++    Unchanged,
++}
++
++/// Pure: classify the foreground window for « Seulement sur le bureau ».
++pub fn desktop_signal(fg: Option<&ForegroundInfo>) -> DesktopSignal {
++    let Some(fg) = fg else { return DesktopSignal::Unchanged };
++    if fg.own_process {
++        return DesktopSignal::Unchanged;
++    }
++    match fg.class.as_str() {
++        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => DesktopSignal::Desktop,
++        class if SHELL_CLASSES.contains(&class) => DesktopSignal::Unchanged,
++        _ => DesktopSignal::App,
++    }
++}
++
++/// A new reading must hold this long before the desktop / app state flips, so focus that bounces through several
++/// windows (closing an app, Alt+Tab, a dialog popping up) does not make the dock slide in and out.
++pub const DESKTOP_SETTLE: Duration = Duration::from_millis(180);
++
++/// Pure state for « Seulement sur le bureau »: is the desktop what the user is looking at. The first reading
++/// applies at once; after that a change needs `DESKTOP_SETTLE` of the same reading.
++#[derive(Debug, Default)]
++pub struct DesktopTracker {
++    on_desktop: Option<bool>,
++    pending: Option<(bool, Instant)>,
++}
++
++impl DesktopTracker {
++    pub fn step(&mut self, signal: DesktopSignal, now: Instant) -> bool {
++        let target = match signal {
++            DesktopSignal::Desktop => true,
++            DesktopSignal::App => false,
++            DesktopSignal::Unchanged => return self.on_desktop.unwrap_or(true),
++        };
++        match self.on_desktop {
++            None => self.on_desktop = Some(target),
++            Some(current) if current == target => self.pending = None,
++            Some(_) => match self.pending {
++                Some((seen, since)) if seen == target => {
++                    if now.duration_since(since) >= DESKTOP_SETTLE {
++                        self.on_desktop = Some(target);
++                        self.pending = None;
++                    }
++                }
++                _ => self.pending = Some((target, now)),
++            },
++        }
++        self.on_desktop.unwrap_or(true)
++    }
++
++    /// A change is waiting out `DESKTOP_SETTLE`: the watcher must look again soon.
++    pub fn settling(&self) -> bool {
++        self.pending.is_some()
++    }
++
++    /// The mode was switched off: the next reading applies at once again.
++    pub fn reset(&mut self) {
++        *self = Self::default();
++    }
+ }
+ 
+ /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
+@@ -1192,6 +1258,10 @@ fn wait_foreground_change(timeout: Duration) -> bool {
+ /// Fallback poll when no foreground event arrives (exclusive-fullscreen transitions do not
+ /// always raise one).
+ const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
++/// « Seulement sur le bureau »: the foreground is re-read this often even without a foreground event.
++const DESKTOP_READ_EVERY: Duration = Duration::from_millis(100);
++/// Watcher cadence while a desktop / app change waits out `DESKTOP_SETTLE`.
++const DESKTOP_SETTLE_POLL: Duration = Duration::from_millis(40);
+ /// Taskbar enforcement / affinity / display-change checks keep their 500 ms cadence.
+ const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(500);
+ /// Slide-out animation length before the dock is truly hidden.
+@@ -1606,9 +1676,37 @@ pub fn start_fullscreen_watch(app: AppHandle) {
+             let mut stale: HashMap<String, StaleHold> = HashMap::new();
+             let mut last_monitor_count = 0usize;
+             let mut dwm = super::compositor::RestartWatch::default();
++            // « Seulement sur le bureau »: auto-hide runs only while an app is in front.
++            let mut desk = DesktopTracker::default();
++            let mut on_desktop = true;
++            let mut last_desktop_read = Instant::now() - DESKTOP_READ_EVERY;
+             loop {
+-                let auto_on = app.state::<AppState>().settings.read().auto_hide_dock;
+-                let foreground_changed = wait_foreground_change(if auto_on { auto_poll.min(FULLSCREEN_POLL) } else { FULLSCREEN_POLL });
++                let (auto_cfg, desktop_only) = {
++                    let s = app.state::<AppState>();
++                    let s = s.settings.read();
++                    (s.auto_hide_dock, s.desktop_only)
++                };
++                let auto_on = if desktop_only { !on_desktop } else { auto_cfg };
++                let wait = if auto_on {
++                    auto_poll.min(FULLSCREEN_POLL)
++                } else if desk.settling() {
++                    DESKTOP_SETTLE_POLL
++                } else {
++                    FULLSCREEN_POLL
++                };
++                let foreground_changed = wait_foreground_change(wait);
++                if !desktop_only {
++                    desk.reset();
++                    on_desktop = true;
++                } else if foreground_changed || desk.settling() || last_desktop_read.elapsed() >= DESKTOP_READ_EVERY {
++                    last_desktop_read = Instant::now();
++                    let signal = desktop_signal(foreground_info(unsafe { GetForegroundWindow() }).as_ref());
++                    let now_on_desktop = desk.step(signal, Instant::now());
++                    if now_on_desktop != on_desktop {
++                        crate::diagnostics::action("system", if now_on_desktop { "desktop in front: dock stays shown" } else { "app in front: dock auto-hides" });
++                    }
++                    on_desktop = now_on_desktop;
++                }
+ 
+                 let Some(dock) = app.get_webview_window("dock") else { continue };
+                 if cached_hwnd == 0 {
+@@ -1654,21 +1752,21 @@ pub fn start_fullscreen_watch(app: AppHandle) {
+                     emit_hidden(&app, hidden, auto.is_hidden());
+                 }
+ 
+-                let (enabled, auto_on, edge, dwell_on, desktop_only) = {
++                let (enabled, edge, dwell_on) = {
+                     let s = app.state::<AppState>();
+                     let s = s.settings.read();
+-                    (s.hide_on_fullscreen, s.auto_hide_dock, DockEdge::parse(&s.position), s.fullscreen_dwell_reveal, s.desktop_only)
++                    (s.hide_on_fullscreen, DockEdge::parse(&s.position), s.fullscreen_dwell_reveal)
+                 };
++                // Over an app the dock auto-hides (the edge brings it back); on the desktop it stays shown.
++                let auto_on = if desktop_only { !on_desktop } else { auto_cfg };
+                 // The fullscreen rule keeps its own cadence even while auto-hide polls at 35 ms.
+                 if foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
+                     last_fullscreen_check = Instant::now();
+-                    // Desktop-only mode hides every dock over any app window, the same way a fullscreen app does.
+-                    let app_in_front = desktop_only && !desktop_in_front(foreground_info(unsafe { GetForegroundWindow() }).as_ref());
+-                    fullscreen = app_in_front || (enabled && fullscreen_in_front(dock_hwnd));
++                    fullscreen = enabled && fullscreen_in_front(dock_hwnd);
+                     // Each extra dock hides only for a fullscreen app on its own monitor.
+                     for window in extra_docks(&app) {
+                         let Ok(raw) = window.hwnd() else { continue };
+-                        let hide = app_in_front || (enabled && fullscreen_in_front(HWND(raw.0)));
++                        let hide = enabled && fullscreen_in_front(HWND(raw.0));
+                         let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);
+                         if hide && !was {
+                             hide_overlay(&window);
+@@ -2189,12 +2287,49 @@ mod tests {
+         let discord = fg("Chrome_WidgetWin_1", RECT { left: 0, top: 0, right: 1200, bottom: 800 });
+         assert!(!should_hide_for(Some(&discord), MON, true));
+         assert!(!should_hide_for(None, MON, true));
+-        // Desktop-only mode: the wallpaper, shell surfaces and Lucent keep the dock; any app window hides it.
+-        assert!(desktop_in_front(None));
+-        assert!(desktop_in_front(Some(&fg("Progman", MON))));
+-        assert!(desktop_in_front(Some(&fg("WorkerW", MON))));
+-        assert!(desktop_in_front(Some(&ForegroundInfo { own_process: true, ..fg("Chrome_WidgetWin_1", MON) })));
+-        assert!(!desktop_in_front(Some(&browser)));
++    }
++
++    #[test]
++    fn desktop_only_reads_the_foreground_window() {
++        use DesktopSignal::{App, Desktop, Unchanged};
++        let browser = ForegroundInfo { has_caption: true, ..fg("Chrome_WidgetWin_1", RECT { left: 100, top: 100, right: 1500, bottom: 900 }) };
++        assert_eq!(desktop_signal(Some(&fg("Progman", MON))), Desktop);
++        assert_eq!(desktop_signal(Some(&fg("WorkerW", MON))), Desktop);
++        assert_eq!(desktop_signal(Some(&fg("Shell_TrayWnd", MON))), Desktop);
++        assert_eq!(desktop_signal(Some(&browser)), App);
++        // Nothing to go on, Lucent's own menus and transient shell surfaces keep whatever state the dock had.
++        assert_eq!(desktop_signal(None), Unchanged);
++        assert_eq!(desktop_signal(Some(&ForegroundInfo { own_process: true, ..browser.clone() })), Unchanged);
++        for class in ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow"] {
++            assert_eq!(desktop_signal(Some(&fg(class, MON))), Unchanged, "{class}");
++        }
++    }
++
++    #[test]
++    fn desktop_tracker_settles_before_it_flips() {
++        use DesktopSignal::{App, Desktop, Unchanged};
++        let t0 = Instant::now();
++        let at = |ms: u64| t0 + Duration::from_millis(ms);
++        let mut d = DesktopTracker::default();
++        // The first reading applies at once: switching the mode on over an app hides at once, no 180 ms of desktop.
++        assert!(!d.step(App, at(0)));
++        // A shell surface or a missing foreground window changes nothing, however long it lasts.
++        assert!(!d.step(Unchanged, at(50)));
++        // Back to the desktop: only after DESKTOP_SETTLE of the same reading.
++        assert!(!d.step(Desktop, at(100)));
++        assert!(d.settling());
++        assert!(!d.step(Desktop, at(200)));
++        assert!(d.step(Desktop, at(300)));
++        assert!(!d.settling());
++        // A focus bounce (app, desktop, app within the settle time) never flips it.
++        assert!(d.step(App, at(400)));
++        assert!(d.step(Desktop, at(450)));
++        assert!(!d.settling());
++        assert!(d.step(App, at(500)));
++        assert!(!d.step(App, at(500 + 180)));
++        // Switched off, the next reading applies at once again.
++        d.reset();
++        assert!(d.step(Desktop, at(1000)));
+     }
+ 
+     #[test]
+diff --git a/src/components/SystemMenu.tsx b/src/components/SystemMenu.tsx
+index 4b928df..bbbdfb5 100644
+--- a/src/components/SystemMenu.tsx
++++ b/src/components/SystemMenu.tsx
+@@ -351,14 +351,16 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
+ 
+ const BT_ICONS: Record<string, LucideIcon> = { audio: Headphones, mouse: Mouse, keyboard: Keyboard, phone: Smartphone, controller: Gamepad2, computer: Laptop };
+ 
+-/** « Bluetooth … »: paired devices and whether each is connected, then the devices nearby with « Pair ». Windows has
+- *  no public API for another app to connect a paired device, so a paired row opens Windows' Bluetooth page; a device
+- *  that needs a PIN to pair does too. */
++/** « Bluetooth … »: paired devices and whether each is connected, then the devices nearby with « Pair ». A paired row
++ *  connects or disconnects the device (Bluetooth Classic); an LE-only device, or one that needs a PIN to pair, opens
++ *  Windows' Bluetooth page instead. */
+ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: boolean | null; onBack?: () => void; openPage: (uri: string) => void; radio?: RadioSwitch }) {
+   const { t } = useI18n();
+   const [devices, setDevices] = useState<BtDevice[] | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   const [pairing, setPairing] = useState<string | null>(null);
++  const [toggling, setToggling] = useState<string | null>(null);
++  const [notice, setNotice] = useState<string | null>(null);
+   // Nearby devices come from a ~6 s scan, apart from the paired list (instant). null = scanning.
+   const [found, setFound] = useState<BtDevice[] | null>([]);
+   const scan = useRef(0);
+@@ -389,6 +391,22 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
+       .catch((e) => (errorMessage(e) === "pin" ? openPage("ms-settings:bluetooth") : setError(errorMessage(e))))
+       .finally(() => setPairing(null));
+   };
++  // Connecting takes a few seconds to show in the device list: refresh the paired list now, then twice more.
++  const refreshPaired = useCallback(() => {
++    const pull = () => ipc.bluetoothDevices().then(setDevices).catch(() => {});
++    pull();
++    window.setTimeout(pull, 2000);
++    window.setTimeout(pull, 5000);
++  }, []);
++  const toggle = (d: BtDevice) => {
++    setToggling(d.id);
++    setNotice(null);
++    ipc
++      .bluetoothSetConnected(d.id, !d.connected)
++      .then(refreshPaired)
++      .catch((e) => (errorMessage(e) === "unsupported" ? openPage("ms-settings:bluetooth") : setNotice(errorMessage(e))))
++      .finally(() => setToggling(null));
++  };
+   const paired = devices?.filter((d) => d.paired) ?? [];
+   const scanning = found === null && radioOn !== false;
+   const nearby = radioOn === false ? [] : (found ?? []);
+@@ -400,6 +418,7 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
+       <SubHeader title={t("sysmenu.bluetooth")} onBack={onBack} radio={radio} action={{ label: t("net.rescan"), icon: RefreshCw, onClick: load }} />
+       <Separator />
+       {radioOn === false && <div className="px-2.5 pb-1 pt-1 text-[11px] lb-muted">{t("bt.off")}</div>}
++      {notice && <div role="alert" className="px-2.5 pb-1 pt-1 text-[11px]" style={{ color: "var(--lb-accent)" }}>{notice}</div>}
+       {error ? (
+         empty(error)
+       ) : !devices ? (
+@@ -417,16 +436,19 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
+                 role="listitem"
+                 data-testid="bt-device"
+                 className="lb-row lb-focus flex w-full items-center gap-2.5 border-none bg-transparent px-2 py-[5px] text-start"
+-                style={{ borderRadius: INNER, color: "var(--lb-text)" }}
+-                title={t("bt.manage")}
+-                onClick={() => openPage("ms-settings:bluetooth")}
++                style={{ borderRadius: INNER, color: "var(--lb-text)", opacity: toggling && toggling !== d.id ? 0.55 : 1 }}
++                title={d.connected ? t("bt.disconnect") : t("bt.connect")}
++                disabled={toggling !== null || radioOn === false}
++                onClick={() => toggle(d)}
+               >
+                 <Icon size={16} strokeWidth={STROKE} className="shrink-0" style={{ color: d.connected ? "var(--lb-accent)" : "var(--lb-muted)" }} />
+                 <span className="min-w-0 flex-1">
+                   <span className="block truncate text-[12px] font-medium">{d.name}</span>
+                   <span className="block text-[10.5px] lb-muted">{d.connected ? t("sysmenu.connected") : t("bt.paired")}</span>
+                 </span>
+-                <ChevronRight size={14} strokeWidth={STROKE} className="rtl-flip shrink-0 lb-faint" />
++                <span className="shrink-0 text-[11px] font-semibold" style={{ color: "var(--lb-accent)" }}>
++                  {toggling === d.id ? "…" : d.connected ? t("bt.disconnect") : t("bt.connect")}
++                </span>
+               </button>
+             );
+           })}
+diff --git a/src/i18n/locales/ar.ts b/src/i18n/locales/ar.ts
+index 0bab3af..5175cd9 100644
+--- a/src/i18n/locales/ar.ts
++++ b/src/i18n/locales/ar.ts
+@@ -531,7 +531,7 @@ export const ar: Dictionary = {
+   "settings.position": "الموضع",
+   "settings.hideFullscreen": "إخفاء أثناء الألعاب والفيديو بملء الشاشة",
+   "settings.desktopOnly": "على سطح المكتب فقط",
+-  "settings.desktopOnlyHint": "لا يظهر الشريط إلا عندما يكون سطح المكتب في المقدمة مع خلفيتك. أي تطبيق مفتوح يخفيه",
++  "settings.desktopOnlyHint": "ظاهر دائمًا على سطح المكتب. عند فتح تطبيق يختفي الشريط ويعود عند تحريك المؤشر إلى حافة الشاشة. يحل محل الإخفاء التلقائي",
+   "settings.hideFullscreenHint": "ينزلق بعيدًا عندما يكون تطبيق بملء الشاشة في المقدمة",
+   "settings.autoHideDock": "إخفاء الشريط تلقائيًا",
+   "settings.autoHideDockHint": "يخفي الشريط عند ابتعاد المؤشر ويعيد إظهاره عند حافة الشاشة تمامًا",
+@@ -846,6 +846,8 @@ export const ar: Dictionary = {
+   "bt.add": "إضافة جهاز",
+   "bt.nearby": "الأجهزة القريبة",
+   "bt.pair": "إقران",
++  "bt.connect": "اتصال",
++  "bt.disconnect": "قطع الاتصال",
+   "bt.searching": "جارٍ البحث عن الأجهزة…",
+   "preview.minimize": "تصغير {title}",
+   "preview.maximize": "تكبير {title}",
+diff --git a/src/i18n/locales/de.ts b/src/i18n/locales/de.ts
+index 46acfaf..556c1b0 100644
+--- a/src/i18n/locales/de.ts
++++ b/src/i18n/locales/de.ts
+@@ -531,7 +531,7 @@ export const de: Dictionary = {
+   "settings.position": "Position",
+   "settings.hideFullscreen": "Bei Vollbildspielen und -videos ausblenden",
+   "settings.desktopOnly": "Nur auf dem Desktop",
+-  "settings.desktopOnlyHint": "Die Leiste erscheint nur, wenn der Desktop mit deinem Hintergrund im Vordergrund ist. Jede geöffnete App blendet sie aus",
++  "settings.desktopOnlyHint": "Auf dem Desktop immer sichtbar. Ist eine App geöffnet, blendet sich die Leiste aus und kommt zurück, wenn du den Zeiger an den Bildschirmrand bewegst. Ersetzt das automatische Ausblenden",
+   "settings.hideFullscreenHint": "Gleitet weg, wenn eine Vollbild-App im Vordergrund ist",
+   "settings.autoHideDock": "Dock automatisch ausblenden",
+   "settings.autoHideDockHint": "Blendet die Leiste aus, wenn der Mauszeiger sich entfernt, und zeigt sie am Bildschirmrand wieder an",
+@@ -846,6 +846,8 @@ export const de: Dictionary = {
+   "bt.add": "Gerät hinzufügen",
+   "bt.nearby": "Geräte in der Nähe",
+   "bt.pair": "Koppeln",
++  "bt.connect": "Verbinden",
++  "bt.disconnect": "Trennen",
+   "bt.searching": "Suche nach Geräten…",
+   "preview.minimize": "{title} minimieren",
+   "preview.maximize": "{title} maximieren",
+diff --git a/src/i18n/locales/es.ts b/src/i18n/locales/es.ts
+index 4ffb3ae..6e24b5e 100644
+--- a/src/i18n/locales/es.ts
++++ b/src/i18n/locales/es.ts
+@@ -531,7 +531,7 @@ export const es: Dictionary = {
+   "settings.position": "Posición",
+   "settings.hideFullscreen": "Ocultar en juegos y vídeo a pantalla completa",
+   "settings.desktopOnly": "Solo en el escritorio",
+-  "settings.desktopOnlyHint": "La barra solo aparece cuando el escritorio está al frente, con tu fondo de pantalla. Cualquier aplicación abierta la oculta",
++  "settings.desktopOnlyHint": "Siempre visible en el escritorio. Con una aplicación abierta, la barra se oculta y vuelve cuando llevas el puntero al borde de la pantalla. Sustituye al ocultado automático",
+   "settings.hideFullscreenHint": "Se aparta cuando una app a pantalla completa está delante",
+   "settings.autoHideDock": "Ocultar el dock automáticamente",
+   "settings.autoHideDockHint": "Oculta la barra cuando el cursor se aleja y la vuelve a mostrar en el borde de la pantalla",
+@@ -846,6 +846,8 @@ export const es: Dictionary = {
+   "bt.add": "Añadir un dispositivo",
+   "bt.nearby": "Dispositivos cercanos",
+   "bt.pair": "Vincular",
++  "bt.connect": "Conectar",
++  "bt.disconnect": "Desconectar",
+   "bt.searching": "Buscando dispositivos…",
+   "preview.minimize": "Minimizar {title}",
+   "preview.maximize": "Maximizar {title}",
+diff --git a/src/i18n/locales/fa.ts b/src/i18n/locales/fa.ts
+index 5c07c7a..0619c51 100644
+--- a/src/i18n/locales/fa.ts
++++ b/src/i18n/locales/fa.ts
+@@ -531,7 +531,7 @@ export const fa: Dictionary = {
+   "settings.position": "موقعیت",
+   "settings.hideFullscreen": "پنهان در بازی‌ها و ویدیوهای تمام‌صفحه",
+   "settings.desktopOnly": "فقط روی دسکتاپ",
+-  "settings.desktopOnlyHint": "نوار فقط وقتی دسکتاپ با تصویر زمینه‌تان در جلو است نمایش داده می‌شود. هر برنامهٔ باز آن را پنهان می‌کند",
++  "settings.desktopOnlyHint": "روی دسکتاپ همیشه نمایان است. وقتی برنامه‌ای باز است، نوار پنهان می‌شود و با بردن نشانگر به لبهٔ صفحه برمی‌گردد. جایگزین پنهان‌سازی خودکار می‌شود",
+   "settings.hideFullscreenHint": "وقتی برنامه تمام‌صفحه جلوست کنار می‌رود",
+   "settings.autoHideDock": "پنهان‌سازی خودکار داک",
+   "settings.autoHideDockHint": "وقتی نشانگر دور می‌شود نوار را پنهان می‌کند و در لبه صفحه دوباره نشان می‌دهد",
+@@ -846,6 +846,8 @@ export const fa: Dictionary = {
+   "bt.add": "افزودن دستگاه",
+   "bt.nearby": "دستگاه‌های نزدیک",
+   "bt.pair": "جفت‌سازی",
++  "bt.connect": "اتصال",
++  "bt.disconnect": "قطع اتصال",
+   "bt.searching": "در حال جستجوی دستگاه‌ها…",
+   "preview.minimize": "کوچک کردن {title}",
+   "preview.maximize": "بزرگ کردن {title}",
+diff --git a/src/i18n/locales/it.ts b/src/i18n/locales/it.ts
+index 34f1d7c..25d905f 100644
+--- a/src/i18n/locales/it.ts
++++ b/src/i18n/locales/it.ts
+@@ -531,7 +531,7 @@ export const it: Dictionary = {
+   "settings.position": "Posizione",
+   "settings.hideFullscreen": "Nascondi durante giochi e video a schermo intero",
+   "settings.desktopOnly": "Solo sul desktop",
+-  "settings.desktopOnlyHint": "La barra appare solo quando il desktop è in primo piano, con lo sfondo. Qualsiasi app aperta la nasconde",
++  "settings.desktopOnlyHint": "Sempre visibile sul desktop. Con un'app aperta, la barra si nasconde e torna quando sposti il puntatore sul bordo dello schermo. Sostituisce il nascondimento automatico",
+   "settings.hideFullscreenHint": "Scivola via quando un'app a schermo intero è in primo piano",
+   "settings.autoHideDock": "Nascondi automaticamente il dock",
+   "settings.autoHideDockHint": "Nasconde la barra quando il cursore si allontana e la mostra di nuovo sul bordo dello schermo",
+@@ -846,6 +846,8 @@ export const it: Dictionary = {
+   "bt.add": "Aggiungi un dispositivo",
+   "bt.nearby": "Dispositivi nelle vicinanze",
+   "bt.pair": "Associa",
++  "bt.connect": "Connetti",
++  "bt.disconnect": "Disconnetti",
+   "bt.searching": "Ricerca dispositivi…",
+   "preview.minimize": "Riduci a icona {title}",
+   "preview.maximize": "Ingrandisci {title}",
+diff --git a/src/i18n/locales/ja.ts b/src/i18n/locales/ja.ts
+index f4d05eb..df7dfeb 100644
+--- a/src/i18n/locales/ja.ts
++++ b/src/i18n/locales/ja.ts
+@@ -531,7 +531,7 @@ export const ja: Dictionary = {
+   "settings.position": "位置",
+   "settings.hideFullscreen": "全画面のゲームや動画では隠す",
+   "settings.desktopOnly": "デスクトップでのみ表示",
+-  "settings.desktopOnlyHint": "デスクトップが前面にあるときだけ、壁紙と一緒にバーを表示します。アプリを開くと非表示になります",
++  "settings.desktopOnlyHint": "デスクトップでは常に表示します。アプリを開くとバーは隠れ、ポインターを画面の端に動かすと戻ります。自動的に隠す設定の代わりになります",
+   "settings.hideFullscreenHint": "全画面アプリが前面にあるときはスライドして隠れます",
+   "settings.autoHideDock": "ドックを自動的に隠す",
+   "settings.autoHideDockHint": "カーソルが離れるとバーを隠し、画面の端で再表示します",
+@@ -846,6 +846,8 @@ export const ja: Dictionary = {
+   "bt.add": "デバイスを追加",
+   "bt.nearby": "近くのデバイス",
+   "bt.pair": "ペアリング",
++  "bt.connect": "接続",
++  "bt.disconnect": "切断",
+   "bt.searching": "デバイスを検索中…",
+   "preview.minimize": "{title} を最小化",
+   "preview.maximize": "{title} を最大化",
+diff --git a/src/i18n/locales/ko.ts b/src/i18n/locales/ko.ts
+index e494a67..8fd0be5 100644
+--- a/src/i18n/locales/ko.ts
++++ b/src/i18n/locales/ko.ts
+@@ -531,7 +531,7 @@ export const ko: Dictionary = {
+   "settings.position": "위치",
+   "settings.hideFullscreen": "전체 화면 게임과 동영상에서 숨기기",
+   "settings.desktopOnly": "바탕 화면에서만",
+-  "settings.desktopOnlyHint": "바탕 화면이 앞에 있을 때만 배경 화면과 함께 바를 표시합니다. 앱을 열면 숨겨집니다",
++  "settings.desktopOnlyHint": "바탕 화면에서는 항상 표시됩니다. 앱을 열면 바가 숨겨지고, 포인터를 화면 가장자리로 옮기면 다시 나타납니다. 자동 숨김을 대체합니다",
+   "settings.hideFullscreenHint": "전체 화면 앱이 앞에 있으면 밀려나 숨겨집니다",
+   "settings.autoHideDock": "독 자동 숨기기",
+   "settings.autoHideDockHint": "커서가 멀어지면 바를 숨기고, 화면 가장자리에 닿으면 다시 표시합니다",
+@@ -846,6 +846,8 @@ export const ko: Dictionary = {
+   "bt.add": "장치 추가",
+   "bt.nearby": "주변 기기",
+   "bt.pair": "페어링",
++  "bt.connect": "연결",
++  "bt.disconnect": "연결 해제",
+   "bt.searching": "기기 검색 중…",
+   "preview.minimize": "{title} 최소화",
+   "preview.maximize": "{title} 최대화",
+diff --git a/src/i18n/locales/nl.ts b/src/i18n/locales/nl.ts
+index 47cfa4a..ef2c541 100644
+--- a/src/i18n/locales/nl.ts
++++ b/src/i18n/locales/nl.ts
+@@ -536,7 +536,7 @@ export const nl: Dictionary = {
+   "settings.position": "Positie",
+   "settings.hideFullscreen": "Verbergen tijdens games en video op volledig scherm",
+   "settings.desktopOnly": "Alleen op het bureaublad",
+-  "settings.desktopOnlyHint": "De balk verschijnt alleen als het bureaublad met je achtergrond vooraan staat. Elke geopende app verbergt hem",
++  "settings.desktopOnlyHint": "Op het bureaublad altijd zichtbaar. Met een geopende app verdwijnt de balk en komt hij terug als je de aanwijzer naar de schermrand beweegt. Vervangt automatisch verbergen",
+   "settings.hideFullscreenHint": "Schuift weg als er een app op volledig scherm vooraan staat",
+   "settings.autoHideDock": "Dock automatisch verbergen",
+   "settings.autoHideDockHint": "Verbergt de balk als de cursor weggaat en toont hem weer aan de uiterste rand van het scherm",
+@@ -859,6 +859,8 @@ export const nl: Dictionary = {
+   "bt.add": "Een apparaat toevoegen",
+   "bt.nearby": "Apparaten in de buurt",
+   "bt.pair": "Koppelen",
++  "bt.connect": "Verbinden",
++  "bt.disconnect": "Verbinding verbreken",
+   "bt.searching": "Zoeken naar apparaten…",
+   "preview.minimize": "{title} minimaliseren",
+   "preview.maximize": "{title} maximaliseren",
+diff --git a/src/i18n/locales/pt.ts b/src/i18n/locales/pt.ts
+index 8c8a8a2..ef46510 100644
+--- a/src/i18n/locales/pt.ts
++++ b/src/i18n/locales/pt.ts
+@@ -531,7 +531,7 @@ export const pt: Dictionary = {
+   "settings.position": "Posição",
+   "settings.hideFullscreen": "Ocultar em jogos e vídeos em tela cheia",
+   "settings.desktopOnly": "Somente na área de trabalho",
+-  "settings.desktopOnlyHint": "A barra só aparece quando a área de trabalho está à frente, com seu papel de parede. Qualquer app aberto a esconde",
++  "settings.desktopOnlyHint": "Sempre visível na área de trabalho. Com um app aberto, a barra se esconde e volta quando você leva o ponteiro à borda da tela. Substitui a ocultação automática",
+   "settings.hideFullscreenHint": "Desliza para fora quando um app em tela cheia está na frente",
+   "settings.autoHideDock": "Ocultar o dock automaticamente",
+   "settings.autoHideDockHint": "Oculta a barra quando o cursor se afasta e mostra de novo na borda da tela",
+@@ -846,6 +846,8 @@ export const pt: Dictionary = {
+   "bt.add": "Adicionar um dispositivo",
+   "bt.nearby": "Dispositivos próximos",
+   "bt.pair": "Emparelhar",
++  "bt.connect": "Conectar",
++  "bt.disconnect": "Desconectar",
+   "bt.searching": "A procurar dispositivos…",
+   "preview.minimize": "Minimizar {title}",
+   "preview.maximize": "Maximizar {title}",
+diff --git a/src/i18n/locales/ru.ts b/src/i18n/locales/ru.ts
+index 891b197..70e2b39 100644
+--- a/src/i18n/locales/ru.ts
++++ b/src/i18n/locales/ru.ts
+@@ -531,7 +531,7 @@ export const ru: Dictionary = {
+   "settings.position": "Положение",
+   "settings.hideFullscreen": "Скрывать в играх и видео на весь экран",
+   "settings.desktopOnly": "Только на рабочем столе",
+-  "settings.desktopOnlyHint": "Панель видна, только когда впереди рабочий стол с обоями. Любое открытое приложение её скрывает",
++  "settings.desktopOnlyHint": "На рабочем столе панель видна всегда. Когда открыто приложение, она прячется и возвращается, если подвести указатель к краю экрана. Заменяет автоскрытие",
+   "settings.hideFullscreenHint": "Уезжает, когда впереди полноэкранное приложение",
+   "settings.autoHideDock": "Автоматически скрывать док",
+   "settings.autoHideDockHint": "Скрывает панель, когда курсор уходит, и снова показывает у самого края экрана",
+@@ -846,6 +846,8 @@ export const ru: Dictionary = {
+   "bt.add": "Добавить устройство",
+   "bt.nearby": "Устройства поблизости",
+   "bt.pair": "Подключить",
++  "bt.connect": "Подключить",
++  "bt.disconnect": "Отключить",
+   "bt.searching": "Поиск устройств…",
+   "preview.minimize": "Свернуть {title}",
+   "preview.maximize": "Развернуть {title}",
+diff --git a/src/i18n/locales/tr.ts b/src/i18n/locales/tr.ts
+index 53caa30..97dcde6 100644
+--- a/src/i18n/locales/tr.ts
++++ b/src/i18n/locales/tr.ts
+@@ -531,7 +531,7 @@ export const tr: Dictionary = {
+   "settings.position": "Konum",
+   "settings.hideFullscreen": "Tam ekran oyun ve videolarda gizle",
+   "settings.desktopOnly": "Yalnızca masaüstünde",
+-  "settings.desktopOnlyHint": "Çubuk yalnızca masaüstü duvar kağıdınızla öndeyken görünür. Açık bir uygulama onu gizler",
++  "settings.desktopOnlyHint": "Masaüstünde her zaman görünür. Bir uygulama açıkken çubuk gizlenir ve imleci ekran kenarına götürdüğünüzde geri gelir. Otomatik gizlemenin yerine geçer",
+   "settings.hideFullscreenHint": "Önde tam ekran bir uygulama varken kayarak gizlenir",
+   "settings.autoHideDock": "Dock'u otomatik gizle",
+   "settings.autoHideDockHint": "İmleç uzaklaşınca çubuğu gizler, ekranın en kenarında yeniden gösterir",
+@@ -846,6 +846,8 @@ export const tr: Dictionary = {
+   "bt.add": "Aygıt ekle",
+   "bt.nearby": "Yakındaki cihazlar",
+   "bt.pair": "Eşleştir",
++  "bt.connect": "Bağlan",
++  "bt.disconnect": "Bağlantıyı kes",
+   "bt.searching": "Cihazlar aranıyor…",
+   "preview.minimize": "{title} simge durumuna küçült",
+   "preview.maximize": "{title} ekranı kapla",
+diff --git a/src/i18n/locales/zh.ts b/src/i18n/locales/zh.ts
+index 442a645..993341f 100644
+--- a/src/i18n/locales/zh.ts
++++ b/src/i18n/locales/zh.ts
+@@ -531,7 +531,7 @@ export const zh: Dictionary = {
+   "settings.position": "位置",
+   "settings.hideFullscreen": "全屏游戏和视频时隐藏",
+   "settings.desktopOnly": "仅在桌面显示",
+-  "settings.desktopOnlyHint": "仅当桌面（壁纸）位于最前面时显示栏，打开任何应用都会隐藏它",
++  "settings.desktopOnlyHint": "在桌面上始终显示。打开应用后栏会收起，将指针移到屏幕边缘时再出现。会取代自动隐藏",
+   "settings.hideFullscreenHint": "有全屏应用在前台时滑开隐藏",
+   "settings.autoHideDock": "自动隐藏程序坞",
+   "settings.autoHideDockHint": "光标移开时隐藏任务条，移到屏幕边缘时重新显示",
+@@ -846,6 +846,8 @@ export const zh: Dictionary = {
+   "bt.add": "添加设备",
+   "bt.nearby": "附近的设备",
+   "bt.pair": "配对",
++  "bt.connect": "连接",
++  "bt.disconnect": "断开",
+   "bt.searching": "正在搜索设备…",
+   "preview.minimize": "最小化 {title}",
+   "preview.maximize": "最大化 {title}",
+diff --git a/src/i18n/translations.ts b/src/i18n/translations.ts
+index 0e17485..32565f3 100644
+--- a/src/i18n/translations.ts
++++ b/src/i18n/translations.ts
+@@ -595,7 +595,7 @@ const en = {
+   "settings.position": "Position",
+   "settings.hideFullscreen": "Hide during fullscreen games & video",
+   "settings.desktopOnly": "Only on the desktop",
+-  "settings.desktopOnlyHint": "Shows the bar only while the desktop is in front, with your wallpaper. Any open app hides it",
++  "settings.desktopOnlyHint": "Always visible on the desktop. With an app open, the bar tucks away and comes back when you move the pointer to the screen edge. Replaces auto-hide",
+   "settings.hideFullscreenHint": "Slides away when a fullscreen app is in front",
+   "settings.autoHideDock": "Automatically hide the dock",
+   "settings.autoHideDockHint": "Hides the bar when the cursor moves away and shows it again at the very edge of the screen",
+@@ -918,6 +918,8 @@ const en = {
+   "bt.add": "Add a device",
+   "bt.nearby": "Nearby devices",
+   "bt.pair": "Pair",
++  "bt.connect": "Connect",
++  "bt.disconnect": "Disconnect",
+   "bt.searching": "Looking for devices…",
+   "preview.minimize": "Minimize {title}",
+   "preview.maximize": "Maximize {title}",
+@@ -1627,7 +1629,7 @@ const fr: Dictionary = {
+   "settings.position": "Position",
+   "settings.hideFullscreen": "Masquer pendant les jeux et vidéos en plein écran",
+   "settings.desktopOnly": "Seulement sur le bureau",
+-  "settings.desktopOnlyHint": "La barre ne s'affiche que lorsque le bureau est au premier plan, avec votre fond d'écran. Toute application ouverte la masque",
++  "settings.desktopOnlyHint": "Toujours visible sur le bureau. Avec une application ouverte, la barre se range et revient quand vous amenez le pointeur au bord de l'écran. Remplace le masquage automatique",
+   "settings.hideFullscreenHint": "S'efface lorsqu'une application en plein écran est au premier plan",
+   "settings.autoHideDock": "Masquer automatiquement le dock",
+   "settings.autoHideDockHint": "Cache la barre lorsque le curseur s'éloigne et la réaffiche tout au bord de l'écran",
+@@ -1950,6 +1952,8 @@ const fr: Dictionary = {
+   "bt.add": "Ajouter un appareil",
+   "bt.nearby": "Appareils à proximité",
+   "bt.pair": "Associer",
++  "bt.connect": "Connecter",
++  "bt.disconnect": "Déconnecter",
+   "bt.searching": "Recherche d’appareils…",
+   "preview.minimize": "Réduire {title}",
+   "preview.maximize": "Agrandir {title}",
+diff --git a/src/lib/ipc.ts b/src/lib/ipc.ts
+index fa1b68f..4c2864c 100644
+--- a/src/lib/ipc.ts
++++ b/src/lib/ipc.ts
+@@ -207,6 +207,7 @@ export const ipc = {
+   bluetoothDevices: () => invoke<BtDevice[]>("bluetooth_devices"),
+   bluetoothNearby: () => invoke<BtDevice[]>("bluetooth_nearby"),
+   bluetoothPair: (id: string) => invoke<void>("bluetooth_pair", { id }),
++  bluetoothSetConnected: (id: string, connect: boolean) => invoke<void>("bluetooth_set_connected", { id, connect }),
+   virtualDesktops: () => invoke<Desktops>("virtual_desktops"),
+   /** index = go there; step = -1 / +1; neither = new desktop. */
+   switchDesktop: (target: { index?: number; step?: number }) => invoke<Desktops>("switch_desktop", { index: target.index ?? null, step: target.step ?? null }),
