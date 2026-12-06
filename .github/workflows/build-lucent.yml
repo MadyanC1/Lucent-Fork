@@ -1,0 +1,48 @@
+name: build-lucent
+
+# Builds Lucent 2.1.5 + the Bluetooth connect / "Only on the desktop" patch on GitHub's Windows machines.
+# Run it from the Actions tab (Run workflow). The installer shows up at the bottom of the finished run.
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # This repo only holds the patch file; the Lucent source is fetched fresh.
+      - uses: actions/checkout@v4
+
+      - name: Get Lucent and apply the patch
+        run: |
+          git clone https://github.com/Ayoub-Yone/Lucent.git lucent-src
+          cd lucent-src
+          git checkout bdf9e91
+          git apply ../lucent-bluetooth-connect.patch
+          git status --short
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare the build
+        working-directory: lucent-src
+        run: |
+          # The author's local build cache path (C:/BuildCache) only exists on their PC.
+          rm -rf .cargo
+          # Auto-update packages need the author's private signing key, which a personal build does not have.
+          sed -i 's/"createUpdaterArtifacts": *true/"createUpdaterArtifacts": false/' src-tauri/tauri.conf.json
+          grep -n createUpdaterArtifacts src-tauri/tauri.conf.json
+          npm ci
+
+      - name: Build the installer
+        working-directory: lucent-src
+        run: npm run tauri build -- --bundles nsis
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lucent-installer
+          path: lucent-src/**/bundle/nsis/*.exe
+          if-no-files-found: error
