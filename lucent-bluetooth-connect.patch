@@ -66,8 +66,54 @@ index 775a151..06ad8a7 100644
          let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"24h"}"#);
          assert_eq!(s.time_format, "24h");
          let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"25h"}"#);
+diff --git a/src-tauri/src/win32/apps_enum.rs b/src-tauri/src/win32/apps_enum.rs
+index a020b45..80004b5 100644
+--- a/src-tauri/src/win32/apps_enum.rs
++++ b/src-tauri/src/win32/apps_enum.rs
+@@ -325,6 +325,41 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
+     BOOL(1)
+ }
+ 
++/// Collects the app windows of other processes that are on screen (not minimized) with their centre on `monitor`.
++struct ShownProbe {
++    monitor: windows::Win32::Foundation::RECT,
++    found: Vec<HWND>,
++}
++
++unsafe extern "system" fn shown_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
++    let probe = unsafe { &mut *(lparam.0 as *mut ShownProbe) };
++    unsafe {
++        if IsIconic(hwnd).as_bool() || !is_taskbar_window(hwnd) || window_pid(hwnd) == GetCurrentProcessId() {
++            return BOOL(1);
++        }
++        let mut rect = windows::Win32::Foundation::RECT::default();
++        if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect).is_err() || rect.right - rect.left < 2 || rect.bottom - rect.top < 2 {
++            return BOOL(1);
++        }
++        let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
++        let m = probe.monitor;
++        if cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom {
++            probe.found.push(hwnd);
++        }
++    }
++    BOOL(1)
++}
++
++/// App windows (the ones the Windows taskbar would list) that are on screen on `monitor`: visible, not minimized, not
++/// on another virtual desktop. Empty means the wallpaper is what the user is looking at there. Cheap: no process lookups.
++pub(crate) fn shown_app_windows_on(monitor: windows::Win32::Foundation::RECT) -> Vec<HWND> {
++    let mut probe = ShownProbe { monitor, found: Vec::new() };
++    unsafe {
++        let _ = EnumWindows(Some(shown_window_proc), LPARAM(&mut probe as *mut _ as isize));
++    }
++    probe.found
++}
++
+ pub(crate) fn enumerate_windows() -> Vec<RawWindow> {
+     use windows::Win32::System::Com::COINIT_MULTITHREADED;
+     let mut out: Vec<RawWindow> = Vec::new();
 diff --git a/src-tauri/src/win32/bluetooth.rs b/src-tauri/src/win32/bluetooth.rs
-index 81da7d6..b0981fa 100644
+index 81da7d6..ddd4e12 100644
 --- a/src-tauri/src/win32/bluetooth.rs
 +++ b/src-tauri/src/win32/bluetooth.rs
 @@ -1,8 +1,9 @@
@@ -82,7 +128,23 @@ index 81da7d6..b0981fa 100644
  
  use serde::Serialize;
  use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
-@@ -155,9 +156,77 @@ pub fn pair(id: &str) -> Result<(), String> {
+@@ -98,10 +99,13 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
+                 continue;
+             }
+             let map = info.Properties()?;
+-            let connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
++            let id = info.Id()?.to_string();
++            // Classic devices: Windows' own link state (what connect / disconnect waits for); the node property can lag.
++            let node_connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
++            let connected = classic_address(&id).and_then(|address| link_up(None, address)).unwrap_or(node_connected);
+             // Class of device: major class in bits 8..12 (LE nodes carry none: the name decides).
+             let major = prop::<u32>(&map, NODE_COD).map(|cod| ((cod >> 8) & 0x1f) as u16);
+-            out.push(BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true });
++            out.push(BtDevice { id, kind: kind_of(major, None, &name), name, connected, paired: true });
+         }
+         Ok(tidy(out))
+     })
+@@ -155,9 +159,118 @@ pub fn pair(id: &str) -> Result<(), String> {
      }
  }
  
@@ -94,9 +156,32 @@ index 81da7d6..b0981fa 100644
 +    u64::from_str_radix(rest.get(..12)?, 16).ok()
 +}
 +
++/// How long a connect / disconnect may take before Windows is declared not to have done it.
++const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
++const DISCONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
++const LINK_POLL: std::time::Duration = std::time::Duration::from_millis(250);
++
++fn device_info(address: u64) -> windows::Win32::Devices::Bluetooth::BLUETOOTH_DEVICE_INFO {
++    use windows::Win32::Devices::Bluetooth::BLUETOOTH_DEVICE_INFO;
++    let mut info = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
++    info.Address.Anonymous.ullLong = address;
++    info
++}
++
++/// Whether Windows has a live link to the Classic device (`None`: it does not know the device). With no radio handle
++/// every local radio is asked.
++fn link_up(radio: Option<windows::Win32::Foundation::HANDLE>, address: u64) -> Option<bool> {
++    use windows::Win32::Devices::Bluetooth::BluetoothGetDeviceInfo;
++    let mut info = device_info(address);
++    // SAFETY: `info` is a live, correctly sized BLUETOOTH_DEVICE_INFO.
++    (unsafe { BluetoothGetDeviceInfo(radio, &mut info) } == 0).then(|| info.fConnected.as_bool())
++}
++
 +/// Connects or disconnects a paired Classic device by switching its installed services (audio, HID...) on or off, the
-+/// way Windows' own toggle does. Connecting cycles each service (off, then on) so a stale link is rebuilt.
-+/// `Err("unsupported")` for an LE-only device: the UI opens Windows' Bluetooth page instead.
++/// way Windows' own toggle does, then waits until Windows reports the link in the wanted state, so `Ok` is the truth.
++/// Connecting cycles each service (off, then on) so a stale link is rebuilt.
++/// Errors: `"unsupported"` (an LE-only device: the UI opens Windows' Bluetooth page), `"denied"` (Windows refused: the
++/// UI opens the page too), `"timeout"` and `"failed"` (the UI says it did not work).
 +pub fn set_connected(id: &str, connect: bool) -> Result<(), String> {
 +    use windows::Win32::Devices::Bluetooth::{BluetoothFindFirstRadio, BluetoothFindRadioClose, BLUETOOTH_FIND_RADIO_PARAMS};
 +    use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -104,52 +189,70 @@ index 81da7d6..b0981fa 100644
 +    let params = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
 +    let mut radio = HANDLE::default();
 +    // SAFETY: `params` and `radio` outlive the call; the radio handle is closed below.
-+    let find = unsafe { BluetoothFindFirstRadio(&params, &mut radio) }.map_err(|_| "no Bluetooth radio".to_string())?;
++    let find = unsafe { BluetoothFindFirstRadio(&params, &mut radio) }.map_err(|_| "failed".to_string())?;
 +    let _ = unsafe { BluetoothFindRadioClose(find) };
-+    let out = set_services(radio, address, connect);
++    let out = switch_and_wait(radio, address, connect);
 +    let _ = unsafe { CloseHandle(radio) };
 +    out
 +}
 +
++fn switch_and_wait(radio: windows::Win32::Foundation::HANDLE, address: u64, connect: bool) -> Result<(), String> {
++    if link_up(Some(radio), address) == Some(connect) && !connect {
++        return Ok(()); // already disconnected
++    }
++    set_services(radio, address, connect)?;
++    let deadline = std::time::Instant::now() + if connect { CONNECT_WAIT } else { DISCONNECT_WAIT };
++    loop {
++        if link_up(Some(radio), address) == Some(connect) {
++            return Ok(());
++        }
++        if std::time::Instant::now() >= deadline {
++            return Err("timeout".into());
++        }
++        std::thread::sleep(LINK_POLL);
++    }
++}
++
 +fn set_services(radio: windows::Win32::Foundation::HANDLE, address: u64, connect: bool) -> Result<(), String> {
 +    use windows::Win32::Devices::Bluetooth::{
-+        BluetoothEnumerateInstalledServices, BluetoothGetDeviceInfo, BluetoothSetServiceState, BLUETOOTH_DEVICE_INFO, BLUETOOTH_SERVICE_DISABLE,
-+        BLUETOOTH_SERVICE_ENABLE,
++        BluetoothEnumerateInstalledServices, BluetoothSetServiceState, BLUETOOTH_SERVICE_DISABLE, BLUETOOTH_SERVICE_ENABLE,
 +    };
 +    use windows::core::GUID;
 +    const ERROR_ACCESS_DENIED: u32 = 5;
-+    let mut info = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
-+    info.Address.Anonymous.ullLong = address;
++    let info = device_info(address);
 +    // SAFETY: every pointer passed below points at a live local; `guids` is sized from the count Windows reports.
 +    unsafe {
-+        if BluetoothGetDeviceInfo(Some(radio), &mut info) != 0 {
-+            return Err("device not found".into());
++        if link_up(Some(radio), address).is_none() {
++            return Err("failed".into()); // Windows does not know this device
 +        }
 +        let mut count = 0u32;
 +        BluetoothEnumerateInstalledServices(Some(radio), &info, &mut count, None); // ERROR_MORE_DATA: fills `count`
 +        if count == 0 {
-+            return Err("no Bluetooth service on this device".into());
++            return Err("failed".into());
 +        }
-+        let mut guids = vec![GUID::zeroed(); count as usize];
++        let mut guids = vec![GUID::default(); count as usize];
 +        if BluetoothEnumerateInstalledServices(Some(radio), &info, &mut count, Some(guids.as_mut_ptr())) != 0 {
-+            return Err("could not list the device's services".into());
++            return Err("failed".into());
 +        }
 +        guids.truncate(count as usize);
++        let set = |guid: &GUID, flag: u32| BluetoothSetServiceState(Some(radio), &info, guid, flag);
 +        let (mut done, mut denied) = (false, false);
++        if connect {
++            // Off, a short pause so Windows lets go of the old state, then on: the "on" starts the connection.
++            for guid in &guids {
++                let _ = set(guid, BLUETOOTH_SERVICE_DISABLE);
++            }
++            std::thread::sleep(std::time::Duration::from_millis(350));
++        }
 +        for guid in &guids {
-+            let code = if connect {
-+                let _ = BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_DISABLE);
-+                BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_ENABLE)
-+            } else {
-+                BluetoothSetServiceState(Some(radio), &info, guid, BLUETOOTH_SERVICE_DISABLE)
-+            };
++            let code = set(guid, if connect { BLUETOOTH_SERVICE_ENABLE } else { BLUETOOTH_SERVICE_DISABLE });
 +            done |= code == 0;
 +            denied |= code == ERROR_ACCESS_DENIED;
 +        }
 +        match (done, denied) {
 +            (true, _) => Ok(()),
-+            (false, true) => Err("Windows refused (access denied)".into()),
-+            _ => Err(if connect { "could not connect" } else { "could not disconnect" }.into()),
++            (false, true) => Err("denied".into()),
++            _ => Err("failed".into()),
 +        }
 +    }
 +}
@@ -161,7 +264,7 @@ index 81da7d6..b0981fa 100644
  
      #[test]
      fn device_classes_map_to_icons() {
-@@ -172,6 +241,14 @@ mod tests {
+@@ -172,6 +285,14 @@ mod tests {
          assert_eq!(kind_of(None, None, "Thermostat"), "other");
      }
  
@@ -177,10 +280,10 @@ index 81da7d6..b0981fa 100644
      #[test]
      #[ignore]
 diff --git a/src-tauri/src/win32/window_manager.rs b/src-tauri/src/win32/window_manager.rs
-index 7416f5a..e320719 100644
+index 7416f5a..6a6f7f1 100644
 --- a/src-tauri/src/win32/window_manager.rs
 +++ b/src-tauri/src/win32/window_manager.rs
-@@ -1127,9 +1127,75 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
+@@ -1127,9 +1127,93 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
      !fg.has_caption || d3d_fullscreen
  }
  
@@ -199,17 +302,35 @@ index 7416f5a..e320719 100644
 +    Unchanged,
 +}
 +
-+/// Pure: classify the foreground window for « Seulement sur le bureau ».
-+pub fn desktop_signal(fg: Option<&ForegroundInfo>) -> DesktopSignal {
-+    let Some(fg) = fg else { return DesktopSignal::Unchanged };
-+    if fg.own_process {
-+        return DesktopSignal::Unchanged;
++/// Pure: is the user on the desktop (« Seulement sur le bureau »)?
++/// - `fg`: the foreground window. - `fg_here`: it is visible, not minimized and on the dock's screen.
++/// - `apps_here`: some app window is on screen on the dock's screen (`apps_enum::shown_app_windows_on`).
++/// The focus alone is not enough: after Win+D or closing the last window Windows often leaves it on a shell helper
++/// window or on nothing at all. So no app window on screen means the desktop, whatever has the focus.
++pub fn desktop_signal(fg: Option<&ForegroundInfo>, fg_here: bool, apps_here: bool) -> DesktopSignal {
++    let class = fg.filter(|f| !f.own_process).map(|f| f.class.as_str());
++    match class {
++        // The wallpaper (or the hidden Windows taskbar) was clicked: the desktop, even with windows behind it.
++        Some("Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") => DesktopSignal::Desktop,
++        Some(c) if fg_here && !SHELL_CLASSES.contains(&c) => DesktopSignal::App,
++        _ if !apps_here => DesktopSignal::Desktop,
++        Some(c) if !SHELL_CLASSES.contains(&c) => DesktopSignal::App,
++        // Lucent's own menus, a transient shell surface or no foreground window, over apps still on screen.
++        _ => DesktopSignal::Unchanged,
 +    }
-+    match fg.class.as_str() {
-+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => DesktopSignal::Desktop,
-+        class if SHELL_CLASSES.contains(&class) => DesktopSignal::Unchanged,
-+        _ => DesktopSignal::App,
-+    }
++}
++
++/// Reads the dock's screen for `desktop_signal`; also the class of an app window on screen, for the bug report.
++fn read_desktop(dock_hwnd: HWND) -> (DesktopSignal, Option<String>) {
++    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
++    let monitor = monitor_rect_of(dock_hwnd);
++    let fg_hwnd = unsafe { GetForegroundWindow() };
++    let fg = foreground_info(fg_hwnd);
++    let blocker = monitor.and_then(|m| super::apps_enum::shown_app_windows_on(m).into_iter().map(class_name).find(|c| !SHELL_CLASSES.contains(&c.as_str())));
++    let fg_here = monitor.is_some()
++        && fg.as_ref().is_some_and(|f| Some(f.monitor) == monitor)
++        && unsafe { IsWindowVisible(fg_hwnd).as_bool() && !IsIconic(fg_hwnd).as_bool() };
++    (desktop_signal(fg.as_ref(), fg_here, blocker.is_some()), blocker)
 +}
 +
 +/// A new reading must hold this long before the desktop / app state flips, so focus that bounces through several
@@ -259,7 +380,7 @@ index 7416f5a..e320719 100644
  }
  
  /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
-@@ -1192,6 +1258,10 @@ fn wait_foreground_change(timeout: Duration) -> bool {
+@@ -1192,6 +1276,10 @@ fn wait_foreground_change(timeout: Duration) -> bool {
  /// Fallback poll when no foreground event arrives (exclusive-fullscreen transitions do not
  /// always raise one).
  const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
@@ -270,7 +391,7 @@ index 7416f5a..e320719 100644
  /// Taskbar enforcement / affinity / display-change checks keep their 500 ms cadence.
  const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(500);
  /// Slide-out animation length before the dock is truly hidden.
-@@ -1606,9 +1676,37 @@ pub fn start_fullscreen_watch(app: AppHandle) {
+@@ -1606,9 +1694,25 @@ pub fn start_fullscreen_watch(app: AppHandle) {
              let mut stale: HashMap<String, StaleHold> = HashMap::new();
              let mut last_monitor_count = 0usize;
              let mut dwm = super::compositor::RestartWatch::default();
@@ -295,22 +416,35 @@ index 7416f5a..e320719 100644
 +                    FULLSCREEN_POLL
 +                };
 +                let foreground_changed = wait_foreground_change(wait);
+ 
+                 let Some(dock) = app.get_webview_window("dock") else { continue };
+                 if cached_hwnd == 0 {
+@@ -1619,6 +1723,24 @@ pub fn start_fullscreen_watch(app: AppHandle) {
+                 }
+                 let dock_hwnd = HWND(cached_hwnd as *mut core::ffi::c_void);
+ 
 +                if !desktop_only {
 +                    desk.reset();
 +                    on_desktop = true;
 +                } else if foreground_changed || desk.settling() || last_desktop_read.elapsed() >= DESKTOP_READ_EVERY {
 +                    last_desktop_read = Instant::now();
-+                    let signal = desktop_signal(foreground_info(unsafe { GetForegroundWindow() }).as_ref());
++                    let (signal, blocker) = read_desktop(dock_hwnd);
 +                    let now_on_desktop = desk.step(signal, Instant::now());
 +                    if now_on_desktop != on_desktop {
-+                        crate::diagnostics::action("system", if now_on_desktop { "desktop in front: dock stays shown" } else { "app in front: dock auto-hides" });
++                        let what = match (now_on_desktop, blocker) {
++                            (true, _) => "desktop in front: dock stays shown".to_string(),
++                            (false, Some(class)) => format!("app in front ({class}): dock auto-hides"),
++                            (false, None) => "app in front: dock auto-hides".to_string(),
++                        };
++                        crate::diagnostics::action("system", &what);
 +                    }
 +                    on_desktop = now_on_desktop;
 +                }
- 
-                 let Some(dock) = app.get_webview_window("dock") else { continue };
-                 if cached_hwnd == 0 {
-@@ -1654,21 +1752,21 @@ pub fn start_fullscreen_watch(app: AppHandle) {
++
+                 if last_housekeeping.elapsed() >= HOUSEKEEPING_EVERY {
+                     last_housekeeping = Instant::now();
+                     // A new dwm.exe forgot every window's transparency: the dock became a black band.
+@@ -1654,21 +1776,21 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                      emit_hidden(&app, hidden, auto.is_hidden());
                  }
  
@@ -338,7 +472,7 @@ index 7416f5a..e320719 100644
                          let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);
                          if hide && !was {
                              hide_overlay(&window);
-@@ -2189,12 +2287,49 @@ mod tests {
+@@ -2189,12 +2311,61 @@ mod tests {
          let discord = fg("Chrome_WidgetWin_1", RECT { left: 0, top: 0, right: 1200, bottom: 800 });
          assert!(!should_hide_for(Some(&discord), MON, true));
          assert!(!should_hide_for(None, MON, true));
@@ -351,19 +485,31 @@ index 7416f5a..e320719 100644
 +    }
 +
 +    #[test]
-+    fn desktop_only_reads_the_foreground_window() {
++    fn desktop_only_reads_the_screen_not_just_the_focus() {
 +        use DesktopSignal::{App, Desktop, Unchanged};
 +        let browser = ForegroundInfo { has_caption: true, ..fg("Chrome_WidgetWin_1", RECT { left: 100, top: 100, right: 1500, bottom: 900 }) };
-+        assert_eq!(desktop_signal(Some(&fg("Progman", MON))), Desktop);
-+        assert_eq!(desktop_signal(Some(&fg("WorkerW", MON))), Desktop);
-+        assert_eq!(desktop_signal(Some(&fg("Shell_TrayWnd", MON))), Desktop);
-+        assert_eq!(desktop_signal(Some(&browser)), App);
-+        // Nothing to go on, Lucent's own menus and transient shell surfaces keep whatever state the dock had.
-+        assert_eq!(desktop_signal(None), Unchanged);
-+        assert_eq!(desktop_signal(Some(&ForegroundInfo { own_process: true, ..browser.clone() })), Unchanged);
-+        for class in ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow"] {
-+            assert_eq!(desktop_signal(Some(&fg(class, MON))), Unchanged, "{class}");
++        let own = ForegroundInfo { own_process: true, ..browser.clone() };
++        // Clicking the wallpaper is the desktop even with windows behind it.
++        assert_eq!(desktop_signal(Some(&fg("Progman", MON)), false, true), Desktop);
++        assert_eq!(desktop_signal(Some(&fg("WorkerW", MON)), false, true), Desktop);
++        assert_eq!(desktop_signal(Some(&fg("Shell_TrayWnd", MON)), false, true), Desktop);
++        // An app has the focus on this screen.
++        assert_eq!(desktop_signal(Some(&browser), true, true), App);
++        assert_eq!(desktop_signal(Some(&browser), true, false), App);
++        // Win+D / last window closed: focus left on nothing, on a shell helper or on Lucent, and no app window is on screen.
++        assert_eq!(desktop_signal(None, false, false), Desktop);
++        assert_eq!(desktop_signal(Some(&fg("ForegroundStaging", MON)), false, false), Desktop);
++        assert_eq!(desktop_signal(Some(&own), false, false), Desktop);
++        // A minimized app (or one on another screen) keeping the focus does not count.
++        assert_eq!(desktop_signal(Some(&browser), false, false), Desktop);
++        // The same surfaces over apps that are still on screen change nothing.
++        assert_eq!(desktop_signal(None, false, true), Unchanged);
++        assert_eq!(desktop_signal(Some(&own), false, true), Unchanged);
++        for class in ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow", "ForegroundStaging"] {
++            assert_eq!(desktop_signal(Some(&fg(class, MON)), false, true), Unchanged, "{class}");
 +        }
++        // Focus on another screen while an app is on this one: an app is in front here too.
++        assert_eq!(desktop_signal(Some(&browser), false, true), App);
 +    }
 +
 +    #[test]
@@ -395,86 +541,117 @@ index 7416f5a..e320719 100644
  
      #[test]
 diff --git a/src/components/SystemMenu.tsx b/src/components/SystemMenu.tsx
-index 4b928df..bbbdfb5 100644
+index 4b928df..3f85075 100644
 --- a/src/components/SystemMenu.tsx
 +++ b/src/components/SystemMenu.tsx
-@@ -351,14 +351,16 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
+@@ -351,17 +351,25 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
  
  const BT_ICONS: Record<string, LucideIcon> = { audio: Headphones, mouse: Mouse, keyboard: Keyboard, phone: Smartphone, controller: Gamepad2, computer: Laptop };
  
 -/** « Bluetooth … »: paired devices and whether each is connected, then the devices nearby with « Pair ». Windows has
 - *  no public API for another app to connect a paired device, so a paired row opens Windows' Bluetooth page; a device
 - *  that needs a PIN to pair does too. */
-+/** « Bluetooth … »: paired devices and whether each is connected, then the devices nearby with « Pair ». A paired row
-+ *  connects or disconnects the device (Bluetooth Classic); an LE-only device, or one that needs a PIN to pair, opens
-+ *  Windows' Bluetooth page instead. */
++/** « Bluetooth … »: paired devices with a Connect / Disconnect button (as the Wi-Fi list), then the devices nearby with
++ *  « Pair ». Connecting waits for Windows to confirm the link, so a row only changes state when it really did. An
++ *  LE-only device, or one Windows refuses to switch, opens Windows' Bluetooth page instead. */
  export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: boolean | null; onBack?: () => void; openPage: (uri: string) => void; radio?: RadioSwitch }) {
    const { t } = useI18n();
    const [devices, setDevices] = useState<BtDevice[] | null>(null);
    const [error, setError] = useState<string | null>(null);
    const [pairing, setPairing] = useState<string | null>(null);
-+  const [toggling, setToggling] = useState<string | null>(null);
++  // The device being connected / disconnected (one at a time, as in the Wi-Fi list).
++  const [busy, setBusy] = useState<{ id: string; connecting: boolean } | null>(null);
 +  const [notice, setNotice] = useState<string | null>(null);
    // Nearby devices come from a ~6 s scan, apart from the paired list (instant). null = scanning.
    const [found, setFound] = useState<BtDevice[] | null>([]);
    const scan = useRef(0);
-@@ -389,6 +391,22 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
++  const alive = useRef(true);
++  useEffect(() => {
++    alive.current = true;
++    return () => void (alive.current = false);
++  }, []);
+   const load = useCallback(() => {
+     setError(null);
+     ipc
+@@ -389,6 +397,27 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
        .catch((e) => (errorMessage(e) === "pin" ? openPage("ms-settings:bluetooth") : setError(errorMessage(e))))
        .finally(() => setPairing(null));
    };
-+  // Connecting takes a few seconds to show in the device list: refresh the paired list now, then twice more.
-+  const refreshPaired = useCallback(() => {
-+    const pull = () => ipc.bluetoothDevices().then(setDevices).catch(() => {});
-+    pull();
-+    window.setTimeout(pull, 2000);
-+    window.setTimeout(pull, 5000);
-+  }, []);
-+  const toggle = (d: BtDevice) => {
-+    setToggling(d.id);
++  const act = (d: BtDevice) => {
++    const connect = !d.connected;
++    setBusy({ id: d.id, connecting: connect });
 +    setNotice(null);
 +    ipc
-+      .bluetoothSetConnected(d.id, !d.connected)
-+      .then(refreshPaired)
-+      .catch((e) => (errorMessage(e) === "unsupported" ? openPage("ms-settings:bluetooth") : setNotice(errorMessage(e))))
-+      .finally(() => setToggling(null));
++      .bluetoothSetConnected(d.id, connect)
++      .then(() => {
++        if (!alive.current) return;
++        // Windows confirmed the link: show it at once, then read the list again to settle.
++        setDevices((list) => list && list.map((x) => (x.id === d.id ? { ...x, connected: connect } : x)));
++        window.setTimeout(() => alive.current && ipc.bluetoothDevices().then(setDevices).catch(() => {}), 1200);
++      })
++      .catch((e) => {
++        if (!alive.current) return;
++        const code = errorMessage(e);
++        if (code === "unsupported" || code === "denied") openPage("ms-settings:bluetooth");
++        else setNotice(t(connect ? "bt.connectFailed" : "bt.disconnectFailed"));
++        ipc.bluetoothDevices().then(setDevices).catch(() => {});
++      })
++      .finally(() => alive.current && setBusy(null));
 +  };
    const paired = devices?.filter((d) => d.paired) ?? [];
    const scanning = found === null && radioOn !== false;
    const nearby = radioOn === false ? [] : (found ?? []);
-@@ -400,6 +418,7 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
-       <SubHeader title={t("sysmenu.bluetooth")} onBack={onBack} radio={radio} action={{ label: t("net.rescan"), icon: RefreshCw, onClick: load }} />
-       <Separator />
-       {radioOn === false && <div className="px-2.5 pb-1 pt-1 text-[11px] lb-muted">{t("bt.off")}</div>}
-+      {notice && <div role="alert" className="px-2.5 pb-1 pt-1 text-[11px]" style={{ color: "var(--lb-accent)" }}>{notice}</div>}
-       {error ? (
-         empty(error)
-       ) : !devices ? (
-@@ -417,16 +436,19 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
-                 role="listitem"
-                 data-testid="bt-device"
-                 className="lb-row lb-focus flex w-full items-center gap-2.5 border-none bg-transparent px-2 py-[5px] text-start"
+@@ -411,23 +440,24 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
+         <div role="list" aria-label={t("bt.devices")}>
+           {paired.map((d) => {
+             const Icon = BT_ICONS[d.kind] ?? Bluetooth;
++            const mine = busy?.id === d.id;
++            const state = mine ? t(busy.connecting ? "bt.connecting" : "bt.disconnecting") : d.connected ? t("sysmenu.connected") : t("bt.paired");
+             return (
+-              <button
+-                key={d.id}
+-                role="listitem"
+-                data-testid="bt-device"
+-                className="lb-row lb-focus flex w-full items-center gap-2.5 border-none bg-transparent px-2 py-[5px] text-start"
 -                style={{ borderRadius: INNER, color: "var(--lb-text)" }}
 -                title={t("bt.manage")}
 -                onClick={() => openPage("ms-settings:bluetooth")}
-+                style={{ borderRadius: INNER, color: "var(--lb-text)", opacity: toggling && toggling !== d.id ? 0.55 : 1 }}
-+                title={d.connected ? t("bt.disconnect") : t("bt.connect")}
-+                disabled={toggling !== null || radioOn === false}
-+                onClick={() => toggle(d)}
-               >
+-              >
++              <div key={d.id} role="listitem" data-testid="bt-device" className="lb-row flex items-center gap-2.5 px-2 py-[5px]" style={{ borderRadius: INNER, opacity: busy && !mine ? 0.55 : 1 }}>
                  <Icon size={16} strokeWidth={STROKE} className="shrink-0" style={{ color: d.connected ? "var(--lb-accent)" : "var(--lb-muted)" }} />
                  <span className="min-w-0 flex-1">
                    <span className="block truncate text-[12px] font-medium">{d.name}</span>
-                   <span className="block text-[10.5px] lb-muted">{d.connected ? t("sysmenu.connected") : t("bt.paired")}</span>
+-                  <span className="block text-[10.5px] lb-muted">{d.connected ? t("sysmenu.connected") : t("bt.paired")}</span>
++                  <span className="block text-[10.5px] lb-muted" aria-live="polite">{state}</span>
                  </span>
 -                <ChevronRight size={14} strokeWidth={STROKE} className="rtl-flip shrink-0 lb-faint" />
-+                <span className="shrink-0 text-[11px] font-semibold" style={{ color: "var(--lb-accent)" }}>
-+                  {toggling === d.id ? "…" : d.connected ? t("bt.disconnect") : t("bt.connect")}
-+                </span>
-               </button>
+-              </button>
++                <button
++                  className="lb-focus shrink-0 border-none px-2.5 py-1 text-[11px] font-semibold"
++                  style={{ borderRadius: INNER - 4, background: d.connected ? "rgb(255 255 255 / 0.08)" : "var(--lb-accent)", color: d.connected ? "var(--lb-text)" : "#fff" }}
++                  disabled={busy !== null || radioOn === false}
++                  onClick={() => act(d)}
++                >
++                  {mine ? "…" : d.connected ? t("net.disconnect") : t("net.connect")}
++                </button>
++              </div>
              );
            })}
+         </div>
+@@ -456,6 +486,11 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
+         )}
+         </div>
+       )}
++      {notice && (
++        <div role="alert" className="px-2.5 pb-1 text-[11px]" style={{ color: "var(--lb-red)" }}>
++          {notice}
++        </div>
++      )}
+       <Separator />
+       <button className="lb-row lb-focus flex w-full items-center gap-2.5 border-none bg-transparent px-2 py-[5px] text-start" style={{ borderRadius: INNER, color: "var(--lb-text)" }} onClick={() => openPage("ms-settings:bluetooth")}>
+         <Plus size={15} strokeWidth={STROKE} className="shrink-0 lb-muted" />
 diff --git a/src/i18n/locales/ar.ts b/src/i18n/locales/ar.ts
-index 0bab3af..5175cd9 100644
+index 0bab3af..ec8fe2f 100644
 --- a/src/i18n/locales/ar.ts
 +++ b/src/i18n/locales/ar.ts
 @@ -531,7 +531,7 @@ export const ar: Dictionary = {
@@ -486,17 +663,19 @@ index 0bab3af..5175cd9 100644
    "settings.hideFullscreenHint": "ينزلق بعيدًا عندما يكون تطبيق بملء الشاشة في المقدمة",
    "settings.autoHideDock": "إخفاء الشريط تلقائيًا",
    "settings.autoHideDockHint": "يخفي الشريط عند ابتعاد المؤشر ويعيد إظهاره عند حافة الشاشة تمامًا",
-@@ -846,6 +846,8 @@ export const ar: Dictionary = {
+@@ -846,6 +846,10 @@ export const ar: Dictionary = {
    "bt.add": "إضافة جهاز",
    "bt.nearby": "الأجهزة القريبة",
    "bt.pair": "إقران",
-+  "bt.connect": "اتصال",
-+  "bt.disconnect": "قطع الاتصال",
++  "bt.connecting": "جارٍ الاتصال…",
++  "bt.disconnecting": "جارٍ قطع الاتصال…",
++  "bt.connectFailed": "تعذّر الاتصال. تأكد من تشغيل الجهاز ووجوده في النطاق",
++  "bt.disconnectFailed": "تعذّر قطع الاتصال. جرّب إعدادات Bluetooth في Windows",
    "bt.searching": "جارٍ البحث عن الأجهزة…",
    "preview.minimize": "تصغير {title}",
    "preview.maximize": "تكبير {title}",
 diff --git a/src/i18n/locales/de.ts b/src/i18n/locales/de.ts
-index 46acfaf..556c1b0 100644
+index 46acfaf..61ada8a 100644
 --- a/src/i18n/locales/de.ts
 +++ b/src/i18n/locales/de.ts
 @@ -531,7 +531,7 @@ export const de: Dictionary = {
@@ -508,17 +687,19 @@ index 46acfaf..556c1b0 100644
    "settings.hideFullscreenHint": "Gleitet weg, wenn eine Vollbild-App im Vordergrund ist",
    "settings.autoHideDock": "Dock automatisch ausblenden",
    "settings.autoHideDockHint": "Blendet die Leiste aus, wenn der Mauszeiger sich entfernt, und zeigt sie am Bildschirmrand wieder an",
-@@ -846,6 +846,8 @@ export const de: Dictionary = {
+@@ -846,6 +846,10 @@ export const de: Dictionary = {
    "bt.add": "Gerät hinzufügen",
    "bt.nearby": "Geräte in der Nähe",
    "bt.pair": "Koppeln",
-+  "bt.connect": "Verbinden",
-+  "bt.disconnect": "Trennen",
++  "bt.connecting": "Verbinden …",
++  "bt.disconnecting": "Trennen …",
++  "bt.connectFailed": "Verbindung fehlgeschlagen. Prüfe, ob das Gerät eingeschaltet und in Reichweite ist",
++  "bt.disconnectFailed": "Trennen fehlgeschlagen. Versuche es in den Bluetooth-Einstellungen von Windows",
    "bt.searching": "Suche nach Geräten…",
    "preview.minimize": "{title} minimieren",
    "preview.maximize": "{title} maximieren",
 diff --git a/src/i18n/locales/es.ts b/src/i18n/locales/es.ts
-index 4ffb3ae..6e24b5e 100644
+index 4ffb3ae..695f7ae 100644
 --- a/src/i18n/locales/es.ts
 +++ b/src/i18n/locales/es.ts
 @@ -531,7 +531,7 @@ export const es: Dictionary = {
@@ -530,17 +711,19 @@ index 4ffb3ae..6e24b5e 100644
    "settings.hideFullscreenHint": "Se aparta cuando una app a pantalla completa está delante",
    "settings.autoHideDock": "Ocultar el dock automáticamente",
    "settings.autoHideDockHint": "Oculta la barra cuando el cursor se aleja y la vuelve a mostrar en el borde de la pantalla",
-@@ -846,6 +846,8 @@ export const es: Dictionary = {
+@@ -846,6 +846,10 @@ export const es: Dictionary = {
    "bt.add": "Añadir un dispositivo",
    "bt.nearby": "Dispositivos cercanos",
    "bt.pair": "Vincular",
-+  "bt.connect": "Conectar",
-+  "bt.disconnect": "Desconectar",
++  "bt.connecting": "Conectando…",
++  "bt.disconnecting": "Desconectando…",
++  "bt.connectFailed": "No se pudo conectar. Comprueba que el dispositivo esté encendido y al alcance",
++  "bt.disconnectFailed": "No se pudo desconectar. Prueba la configuración Bluetooth de Windows",
    "bt.searching": "Buscando dispositivos…",
    "preview.minimize": "Minimizar {title}",
    "preview.maximize": "Maximizar {title}",
 diff --git a/src/i18n/locales/fa.ts b/src/i18n/locales/fa.ts
-index 5c07c7a..0619c51 100644
+index 5c07c7a..4c58600 100644
 --- a/src/i18n/locales/fa.ts
 +++ b/src/i18n/locales/fa.ts
 @@ -531,7 +531,7 @@ export const fa: Dictionary = {
@@ -552,17 +735,19 @@ index 5c07c7a..0619c51 100644
    "settings.hideFullscreenHint": "وقتی برنامه تمام‌صفحه جلوست کنار می‌رود",
    "settings.autoHideDock": "پنهان‌سازی خودکار داک",
    "settings.autoHideDockHint": "وقتی نشانگر دور می‌شود نوار را پنهان می‌کند و در لبه صفحه دوباره نشان می‌دهد",
-@@ -846,6 +846,8 @@ export const fa: Dictionary = {
+@@ -846,6 +846,10 @@ export const fa: Dictionary = {
    "bt.add": "افزودن دستگاه",
    "bt.nearby": "دستگاه‌های نزدیک",
    "bt.pair": "جفت‌سازی",
-+  "bt.connect": "اتصال",
-+  "bt.disconnect": "قطع اتصال",
++  "bt.connecting": "در حال اتصال…",
++  "bt.disconnecting": "در حال قطع اتصال…",
++  "bt.connectFailed": "اتصال برقرار نشد. مطمئن شوید دستگاه روشن و در محدوده است",
++  "bt.disconnectFailed": "قطع اتصال انجام نشد. تنظیمات Bluetooth ویندوز را امتحان کنید",
    "bt.searching": "در حال جستجوی دستگاه‌ها…",
    "preview.minimize": "کوچک کردن {title}",
    "preview.maximize": "بزرگ کردن {title}",
 diff --git a/src/i18n/locales/it.ts b/src/i18n/locales/it.ts
-index 34f1d7c..25d905f 100644
+index 34f1d7c..1117a57 100644
 --- a/src/i18n/locales/it.ts
 +++ b/src/i18n/locales/it.ts
 @@ -531,7 +531,7 @@ export const it: Dictionary = {
@@ -574,17 +759,19 @@ index 34f1d7c..25d905f 100644
    "settings.hideFullscreenHint": "Scivola via quando un'app a schermo intero è in primo piano",
    "settings.autoHideDock": "Nascondi automaticamente il dock",
    "settings.autoHideDockHint": "Nasconde la barra quando il cursore si allontana e la mostra di nuovo sul bordo dello schermo",
-@@ -846,6 +846,8 @@ export const it: Dictionary = {
+@@ -846,6 +846,10 @@ export const it: Dictionary = {
    "bt.add": "Aggiungi un dispositivo",
    "bt.nearby": "Dispositivi nelle vicinanze",
    "bt.pair": "Associa",
-+  "bt.connect": "Connetti",
-+  "bt.disconnect": "Disconnetti",
++  "bt.connecting": "Connessione…",
++  "bt.disconnecting": "Disconnessione…",
++  "bt.connectFailed": "Impossibile connettersi. Controlla che il dispositivo sia acceso e a portata",
++  "bt.disconnectFailed": "Impossibile disconnettersi. Prova le impostazioni Bluetooth di Windows",
    "bt.searching": "Ricerca dispositivi…",
    "preview.minimize": "Riduci a icona {title}",
    "preview.maximize": "Ingrandisci {title}",
 diff --git a/src/i18n/locales/ja.ts b/src/i18n/locales/ja.ts
-index f4d05eb..df7dfeb 100644
+index f4d05eb..085c6fc 100644
 --- a/src/i18n/locales/ja.ts
 +++ b/src/i18n/locales/ja.ts
 @@ -531,7 +531,7 @@ export const ja: Dictionary = {
@@ -596,17 +783,19 @@ index f4d05eb..df7dfeb 100644
    "settings.hideFullscreenHint": "全画面アプリが前面にあるときはスライドして隠れます",
    "settings.autoHideDock": "ドックを自動的に隠す",
    "settings.autoHideDockHint": "カーソルが離れるとバーを隠し、画面の端で再表示します",
-@@ -846,6 +846,8 @@ export const ja: Dictionary = {
+@@ -846,6 +846,10 @@ export const ja: Dictionary = {
    "bt.add": "デバイスを追加",
    "bt.nearby": "近くのデバイス",
    "bt.pair": "ペアリング",
-+  "bt.connect": "接続",
-+  "bt.disconnect": "切断",
++  "bt.connecting": "接続中…",
++  "bt.disconnecting": "切断中…",
++  "bt.connectFailed": "接続できませんでした。デバイスの電源が入っていて範囲内にあるか確認してください",
++  "bt.disconnectFailed": "切断できませんでした。WindowsのBluetooth設定をお試しください",
    "bt.searching": "デバイスを検索中…",
    "preview.minimize": "{title} を最小化",
    "preview.maximize": "{title} を最大化",
 diff --git a/src/i18n/locales/ko.ts b/src/i18n/locales/ko.ts
-index e494a67..8fd0be5 100644
+index e494a67..764094b 100644
 --- a/src/i18n/locales/ko.ts
 +++ b/src/i18n/locales/ko.ts
 @@ -531,7 +531,7 @@ export const ko: Dictionary = {
@@ -618,17 +807,19 @@ index e494a67..8fd0be5 100644
    "settings.hideFullscreenHint": "전체 화면 앱이 앞에 있으면 밀려나 숨겨집니다",
    "settings.autoHideDock": "독 자동 숨기기",
    "settings.autoHideDockHint": "커서가 멀어지면 바를 숨기고, 화면 가장자리에 닿으면 다시 표시합니다",
-@@ -846,6 +846,8 @@ export const ko: Dictionary = {
+@@ -846,6 +846,10 @@ export const ko: Dictionary = {
    "bt.add": "장치 추가",
    "bt.nearby": "주변 기기",
    "bt.pair": "페어링",
-+  "bt.connect": "연결",
-+  "bt.disconnect": "연결 해제",
++  "bt.connecting": "연결 중…",
++  "bt.disconnecting": "연결 해제 중…",
++  "bt.connectFailed": "연결하지 못했습니다. 장치가 켜져 있고 범위 안에 있는지 확인하세요",
++  "bt.disconnectFailed": "연결을 해제하지 못했습니다. Windows Bluetooth 설정을 사용해 보세요",
    "bt.searching": "기기 검색 중…",
    "preview.minimize": "{title} 최소화",
    "preview.maximize": "{title} 최대화",
 diff --git a/src/i18n/locales/nl.ts b/src/i18n/locales/nl.ts
-index 47cfa4a..ef2c541 100644
+index 47cfa4a..b3ba82b 100644
 --- a/src/i18n/locales/nl.ts
 +++ b/src/i18n/locales/nl.ts
 @@ -536,7 +536,7 @@ export const nl: Dictionary = {
@@ -640,17 +831,19 @@ index 47cfa4a..ef2c541 100644
    "settings.hideFullscreenHint": "Schuift weg als er een app op volledig scherm vooraan staat",
    "settings.autoHideDock": "Dock automatisch verbergen",
    "settings.autoHideDockHint": "Verbergt de balk als de cursor weggaat en toont hem weer aan de uiterste rand van het scherm",
-@@ -859,6 +859,8 @@ export const nl: Dictionary = {
+@@ -859,6 +859,10 @@ export const nl: Dictionary = {
    "bt.add": "Een apparaat toevoegen",
    "bt.nearby": "Apparaten in de buurt",
    "bt.pair": "Koppelen",
-+  "bt.connect": "Verbinden",
-+  "bt.disconnect": "Verbinding verbreken",
++  "bt.connecting": "Verbinden…",
++  "bt.disconnecting": "Verbreken…",
++  "bt.connectFailed": "Verbinden mislukt. Controleer of het apparaat aan staat en binnen bereik is",
++  "bt.disconnectFailed": "Verbinding verbreken mislukt. Probeer de Bluetooth-instellingen van Windows",
    "bt.searching": "Zoeken naar apparaten…",
    "preview.minimize": "{title} minimaliseren",
    "preview.maximize": "{title} maximaliseren",
 diff --git a/src/i18n/locales/pt.ts b/src/i18n/locales/pt.ts
-index 8c8a8a2..ef46510 100644
+index 8c8a8a2..54963a5 100644
 --- a/src/i18n/locales/pt.ts
 +++ b/src/i18n/locales/pt.ts
 @@ -531,7 +531,7 @@ export const pt: Dictionary = {
@@ -662,17 +855,19 @@ index 8c8a8a2..ef46510 100644
    "settings.hideFullscreenHint": "Desliza para fora quando um app em tela cheia está na frente",
    "settings.autoHideDock": "Ocultar o dock automaticamente",
    "settings.autoHideDockHint": "Oculta a barra quando o cursor se afasta e mostra de novo na borda da tela",
-@@ -846,6 +846,8 @@ export const pt: Dictionary = {
+@@ -846,6 +846,10 @@ export const pt: Dictionary = {
    "bt.add": "Adicionar um dispositivo",
    "bt.nearby": "Dispositivos próximos",
    "bt.pair": "Emparelhar",
-+  "bt.connect": "Conectar",
-+  "bt.disconnect": "Desconectar",
++  "bt.connecting": "Conectando…",
++  "bt.disconnecting": "Desconectando…",
++  "bt.connectFailed": "Não foi possível conectar. Verifique se o dispositivo está ligado e ao alcance",
++  "bt.disconnectFailed": "Não foi possível desconectar. Tente as configurações de Bluetooth do Windows",
    "bt.searching": "A procurar dispositivos…",
    "preview.minimize": "Minimizar {title}",
    "preview.maximize": "Maximizar {title}",
 diff --git a/src/i18n/locales/ru.ts b/src/i18n/locales/ru.ts
-index 891b197..70e2b39 100644
+index 891b197..1fc1573 100644
 --- a/src/i18n/locales/ru.ts
 +++ b/src/i18n/locales/ru.ts
 @@ -531,7 +531,7 @@ export const ru: Dictionary = {
@@ -684,17 +879,19 @@ index 891b197..70e2b39 100644
    "settings.hideFullscreenHint": "Уезжает, когда впереди полноэкранное приложение",
    "settings.autoHideDock": "Автоматически скрывать док",
    "settings.autoHideDockHint": "Скрывает панель, когда курсор уходит, и снова показывает у самого края экрана",
-@@ -846,6 +846,8 @@ export const ru: Dictionary = {
+@@ -846,6 +846,10 @@ export const ru: Dictionary = {
    "bt.add": "Добавить устройство",
    "bt.nearby": "Устройства поблизости",
    "bt.pair": "Подключить",
-+  "bt.connect": "Подключить",
-+  "bt.disconnect": "Отключить",
++  "bt.connecting": "Подключение…",
++  "bt.disconnecting": "Отключение…",
++  "bt.connectFailed": "Не удалось подключиться. Проверьте, что устройство включено и находится рядом",
++  "bt.disconnectFailed": "Не удалось отключиться. Попробуйте настройки Bluetooth в Windows",
    "bt.searching": "Поиск устройств…",
    "preview.minimize": "Свернуть {title}",
    "preview.maximize": "Развернуть {title}",
 diff --git a/src/i18n/locales/tr.ts b/src/i18n/locales/tr.ts
-index 53caa30..97dcde6 100644
+index 53caa30..1ad6f26 100644
 --- a/src/i18n/locales/tr.ts
 +++ b/src/i18n/locales/tr.ts
 @@ -531,7 +531,7 @@ export const tr: Dictionary = {
@@ -706,17 +903,19 @@ index 53caa30..97dcde6 100644
    "settings.hideFullscreenHint": "Önde tam ekran bir uygulama varken kayarak gizlenir",
    "settings.autoHideDock": "Dock'u otomatik gizle",
    "settings.autoHideDockHint": "İmleç uzaklaşınca çubuğu gizler, ekranın en kenarında yeniden gösterir",
-@@ -846,6 +846,8 @@ export const tr: Dictionary = {
+@@ -846,6 +846,10 @@ export const tr: Dictionary = {
    "bt.add": "Aygıt ekle",
    "bt.nearby": "Yakındaki cihazlar",
    "bt.pair": "Eşleştir",
-+  "bt.connect": "Bağlan",
-+  "bt.disconnect": "Bağlantıyı kes",
++  "bt.connecting": "Bağlanıyor…",
++  "bt.disconnecting": "Bağlantı kesiliyor…",
++  "bt.connectFailed": "Bağlanılamadı. Cihazın açık ve menzilde olduğundan emin olun",
++  "bt.disconnectFailed": "Bağlantı kesilemedi. Windows Bluetooth ayarlarını deneyin",
    "bt.searching": "Cihazlar aranıyor…",
    "preview.minimize": "{title} simge durumuna küçült",
    "preview.maximize": "{title} ekranı kapla",
 diff --git a/src/i18n/locales/zh.ts b/src/i18n/locales/zh.ts
-index 442a645..993341f 100644
+index 442a645..1874ac0 100644
 --- a/src/i18n/locales/zh.ts
 +++ b/src/i18n/locales/zh.ts
 @@ -531,7 +531,7 @@ export const zh: Dictionary = {
@@ -728,17 +927,19 @@ index 442a645..993341f 100644
    "settings.hideFullscreenHint": "有全屏应用在前台时滑开隐藏",
    "settings.autoHideDock": "自动隐藏程序坞",
    "settings.autoHideDockHint": "光标移开时隐藏任务条，移到屏幕边缘时重新显示",
-@@ -846,6 +846,8 @@ export const zh: Dictionary = {
+@@ -846,6 +846,10 @@ export const zh: Dictionary = {
    "bt.add": "添加设备",
    "bt.nearby": "附近的设备",
    "bt.pair": "配对",
-+  "bt.connect": "连接",
-+  "bt.disconnect": "断开",
++  "bt.connecting": "正在连接…",
++  "bt.disconnecting": "正在断开…",
++  "bt.connectFailed": "无法连接。请确认设备已开启且在范围内",
++  "bt.disconnectFailed": "无法断开。请尝试使用 Windows 蓝牙设置",
    "bt.searching": "正在搜索设备…",
    "preview.minimize": "最小化 {title}",
    "preview.maximize": "最大化 {title}",
 diff --git a/src/i18n/translations.ts b/src/i18n/translations.ts
-index 0e17485..32565f3 100644
+index 0e17485..61b5775 100644
 --- a/src/i18n/translations.ts
 +++ b/src/i18n/translations.ts
 @@ -595,7 +595,7 @@ const en = {
@@ -750,16 +951,18 @@ index 0e17485..32565f3 100644
    "settings.hideFullscreenHint": "Slides away when a fullscreen app is in front",
    "settings.autoHideDock": "Automatically hide the dock",
    "settings.autoHideDockHint": "Hides the bar when the cursor moves away and shows it again at the very edge of the screen",
-@@ -918,6 +918,8 @@ const en = {
+@@ -918,6 +918,10 @@ const en = {
    "bt.add": "Add a device",
    "bt.nearby": "Nearby devices",
    "bt.pair": "Pair",
-+  "bt.connect": "Connect",
-+  "bt.disconnect": "Disconnect",
++  "bt.connecting": "Connecting…",
++  "bt.disconnecting": "Disconnecting…",
++  "bt.connectFailed": "Couldn't connect. Check that the device is on and in range",
++  "bt.disconnectFailed": "Couldn't disconnect. Try Windows Bluetooth settings",
    "bt.searching": "Looking for devices…",
    "preview.minimize": "Minimize {title}",
    "preview.maximize": "Maximize {title}",
-@@ -1627,7 +1629,7 @@ const fr: Dictionary = {
+@@ -1627,7 +1631,7 @@ const fr: Dictionary = {
    "settings.position": "Position",
    "settings.hideFullscreen": "Masquer pendant les jeux et vidéos en plein écran",
    "settings.desktopOnly": "Seulement sur le bureau",
@@ -768,12 +971,14 @@ index 0e17485..32565f3 100644
    "settings.hideFullscreenHint": "S'efface lorsqu'une application en plein écran est au premier plan",
    "settings.autoHideDock": "Masquer automatiquement le dock",
    "settings.autoHideDockHint": "Cache la barre lorsque le curseur s'éloigne et la réaffiche tout au bord de l'écran",
-@@ -1950,6 +1952,8 @@ const fr: Dictionary = {
+@@ -1950,6 +1954,10 @@ const fr: Dictionary = {
    "bt.add": "Ajouter un appareil",
    "bt.nearby": "Appareils à proximité",
    "bt.pair": "Associer",
-+  "bt.connect": "Connecter",
-+  "bt.disconnect": "Déconnecter",
++  "bt.connecting": "Connexion…",
++  "bt.disconnecting": "Déconnexion…",
++  "bt.connectFailed": "Connexion impossible. Vérifiez que l'appareil est allumé et à portée",
++  "bt.disconnectFailed": "Déconnexion impossible. Essayez les paramètres Bluetooth de Windows",
    "bt.searching": "Recherche d’appareils…",
    "preview.minimize": "Réduire {title}",
    "preview.maximize": "Agrandir {title}",
